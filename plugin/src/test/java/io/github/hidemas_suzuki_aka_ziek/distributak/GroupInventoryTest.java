@@ -283,6 +283,144 @@ public class GroupInventoryTest {
         assertThrows(SecurityException.class,()->GroupInventory.encode(Set.of(1)));
     }
 
+    @Test public void emptyAndShortInventoriesAreRefused()throws Exception {
+        GroupSlot first=populate(0);
+        inventory.reserve();
+        GroupSlot second=populate(1);
+        var secondBefore=snapshot(second);
+        byte[] valid=GroupInventory.encode(Set.of(0,1));
+        // 0 バイトと 1 バイト足りない目録は、どちらも「無い」と読まずに断る。
+        // Zero-byte and one-byte-short inventories are both refused, not read as absent.
+        for(byte[] broken:new byte[][]{new byte[0],Arrays.copyOf(valid,valid.length-1)}) {
+            assertThrows(SecurityException.class,()->GroupInventory.decode(broken));
+            Files.write(root.resolve(GroupInventory.FILE),broken);
+            assertThrows(SecurityException.class,()->inventory.slots());
+            assertThrows(SecurityException.class,()->inventory.recover(disk,disk,file->{}));
+            assertSameFiles(secondBefore,snapshot(second));
+            assertEquals(Set.of(first.alias,second.alias),disk.aliases);
+        }
+    }
+
+    @Test public void firstSlotOpensEvenWhenRecoveryRefuses()throws Exception {
+        // 立ち直りが断っても（壊れた目録・目録に無い枠）、1 つ目は目録を読まずに開ける。2 つ目は開かない。
+        // Even when recovery refuses (a broken inventory, or a slot missing from it), the first slot opens without reading the inventory. The second does not.
+        GroupSlot first=populate(0);
+        GroupSlot stray=populate(1);
+        assertThrows(SecurityException.class,()->inventory.recover(disk,disk,file->{}));
+        inventory.admit(first);
+        assertThrows(SecurityException.class,()->inventory.admit(stray));
+        Files.write(root.resolve(GroupInventory.FILE),new byte[]{1,2,3});
+        assertThrows(SecurityException.class,()->inventory.recover(disk,disk,file->{}));
+        inventory.admit(first);
+        assertThrows(SecurityException.class,()->inventory.admit(stray));
+        // 1 つ目の立ち直りと「使える保存か」も目録を読まない。
+        // The first slot's recovery and the usable-save check do not read the inventory either.
+        GroupFiles.resume(first,disk,disk,file->{});
+        assertTrue(GroupFiles.usable(first,disk));
+        assertEquals(first.alias,GroupSlot.verify(root.toFile(),0,first.directory,first.alias).alias);
+    }
+
+    @Test public void failedOpenDropsTheReservedSlot()throws Exception {
+        GroupSlot first=populate(0);
+        var before=snapshot(first);
+        // 開く途中（ディレクトリと設定を作ったあと）で失敗したら、枠を消して目録から外す。
+        // If opening fails midway (after creating the directory and settings), the slot is deleted and dropped from the inventory.
+        GroupSlot[] opened=new GroupSlot[1];
+        IOException failure=assertThrows(IOException.class,()->inventory.add(slot->{
+            opened[0]=slot;
+            Files.createDirectories(slot.directory.toPath());
+            Files.write(slot.directory.toPath().resolve("settings.bin"),new byte[]{1});
+            disk.aliases.add(slot.alias);
+            throw new IOException("open failed");
+        },disk,disk,file->{}));
+        assertEquals("open failed",failure.getMessage());
+        assertGone(opened[0]);
+        assertEquals(Set.of(0),inventory.slots());
+        assertSameFiles(before,snapshot(first));
+        assertTrue(disk.aliases.contains(first.alias));
+        // 開けたときは目録に残る。
+        // When opening succeeds, the slot stays listed.
+        GroupSlot kept=inventory.add(slot->slot,disk,disk,file->{});
+        assertEquals(Set.of(0,kept.index),inventory.slots());
+    }
+
+    @Test public void recoveryFinishesARemovalStoppedInsideTheTree()throws Exception {
+        // 消去を終えて、ディレクトリを消す途中で止まった。どこで止まっても、次の起動で消し終える。
+        // The erase finished and the process stopped while deleting the directory. Wherever it stopped, the next start finishes.
+        for(int deleted=0;;deleted++) {
+            tearDown();setUp();
+            GroupSlot first=populate(0);
+            var before=snapshot(first);
+            inventory.reserve();
+            GroupSlot second=populate(1);
+            StoreRecovery.erase(GroupFiles.target(second,disk,disk,file->{},()->{},()->{},false));
+            List<Path> left;
+            try(var walk=Files.walk(second.directory.toPath())){left=walk.sorted(Comparator.reverseOrder()).toList();}
+            // ディレクトリそのものは最後の 1 つ。ここで止まるまでに消えた分を消す。
+            // The directory itself is the last one. Delete what was gone before the stop.
+            if(deleted>=left.size())break;
+            for(Path path:left.subList(0,deleted))Files.delete(path);
+            assertEquals(Set.of(0,1),inventory.slots());
+            inventory.recover(disk,disk,file->{});
+            assertGone(second);
+            assertSameFiles(before,snapshot(first));
+            assertTrue(disk.aliases.contains(first.alias));
+        }
+    }
+
+    /**
+     * シンボリックリンクを作る。作れない環境（権限の無い Windows など）では飛ばさずに失敗させる。
+     * <p>
+     * Creates a symbolic link. In an environment that cannot create one (such as Windows without the privilege), fails instead of skipping.
+     */
+    private static void link(Path link,Path target)throws IOException {
+        try{Files.createSymbolicLink(link,target);}
+        catch(UnsupportedOperationException|IOException e){throw new AssertionError("シンボリックリンクを作れないため、リンクの試験ができません: "+e,e);}
+    }
+
+    @Test public void linkedSecondSlotIsRefusedWithoutTouchingTheFirst()throws Exception {
+        GroupSlot first=populate(0);
+        var before=snapshot(first);
+        inventory.reserve();
+        GroupSlot second=GroupSlot.of(root.toFile(),1);
+        // 2 つ目の枠が ../distributak（1 つ目）へのリンク。外すときも立ち直りでも、たどらずに断る。
+        // The second slot is a link to ../distributak (the first). Both removal and recovery refuse without following it.
+        link(second.directory.toPath(),Paths.get("distributak"));
+        disk.aliases.add(second.alias);
+        assertThrows(SecurityException.class,()->inventory.remove(1,disk,disk,file->{},()->{},()->{}));
+        assertThrows(SecurityException.class,()->inventory.recover(disk,disk,file->{}));
+        assertThrows(SecurityException.class,()->GroupSlot.verify(root.toFile(),1,second.directory,second.alias));
+        assertThrows(SecurityException.class,()->second.checked());
+        assertSameFiles(before,snapshot(first));
+        assertFalse(new File(first.directory,"erase.pending").exists());
+        assertTrue(disk.aliases.contains(first.alias));
+        assertEquals(Set.of(0,1),inventory.slots());
+        assertTrue(Files.isSymbolicLink(second.directory.toPath()));
+        // 1 つ目は今までどおり開ける。
+        // The first slot still opens as before.
+        inventory.admit(first);
+        GroupSlot.verify(root.toFile(),0,first.directory,first.alias);
+    }
+
+    @Test public void linksInsideTheSecondSlotAreDeletedWithoutFollowing()throws Exception {
+        GroupSlot first=populate(0);
+        var before=snapshot(first);
+        inventory.reserve();
+        GroupSlot second=populate(1);
+        Path inside=second.directory.toPath();
+        // 中身のディレクトリ・ファイルが 1 つ目を指すリンク、行き先の無いリンク。リンク自体だけを消す。
+        // A directory link and a file link to the first slot, and a dangling link. Only the links themselves are deleted.
+        link(inside.resolve("linked-dir"),Paths.get("..","distributak"));
+        link(inside.resolve("sync-cache").resolve("linked-file"),Paths.get("..","..","distributak","state.bin"));
+        link(inside.resolve("dangling"),Paths.get("..","missing"));
+        inventory.remove(1,disk,disk,file->{},()->{},()->{});
+        assertGone(second);
+        assertFalse(Files.exists(inside,LinkOption.NOFOLLOW_LINKS));
+        assertSameFiles(before,snapshot(first));
+        assertTrue(disk.aliases.contains(first.alias));
+        assertEquals(Set.of(0),inventory.slots());
+    }
+
     @Test public void unknownSlotDirectoryIsRefusedWithoutDeleting()throws Exception {
         GroupSlot first=populate(0);
         // 目録に無い 2 つ目のディレクトリ（目録の無い端末）は、消さずに断る。

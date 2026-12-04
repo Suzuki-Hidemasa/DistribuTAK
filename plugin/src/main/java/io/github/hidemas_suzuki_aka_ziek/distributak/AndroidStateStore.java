@@ -37,7 +37,9 @@ final class AndroidStateStore implements LanRuntime.Storage {
      */
     AndroidStateStore(Context host,GroupSlot requested)throws Exception {
         slot=GroupSlot.verify(root(host),requested.index,requested.directory,requested.alias);
-        if(slot.index!=0&&!inventory(host).slots().contains(slot.index))throw new SecurityException("目録に無い枠です");
+        // 1 つ目は目録を読まない（目録が壊れていても開ける）。
+        // The first slot does not read the inventory (it opens even when the inventory is broken).
+        inventory(host).admit(slot);
         directory=directory(slot);
         ColdFileStore.clearDirectory(new File(directory,"sync-cache"));
         GroupFiles.resume(slot,MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE);
@@ -80,7 +82,9 @@ final class AndroidStateStore implements LanRuntime.Storage {
     }
     private static File root(Context host){return host.getApplicationContext().getNoBackupFilesDir();}
     private static File directory(GroupSlot slot)throws IOException {
-        File directory=slot.directory;
+        // リンクの保存先は開かない（ほかの枠を指しうる）。
+        // A linked storage directory is not opened (it may point at another slot).
+        File directory=slot.checked().directory;
         if(!directory.isDirectory()&&!directory.mkdirs())throw new IOException("保存先を開けません");return directory;
     }
     // AtomicFile の形の印と、AtomicFile の一時ファイルを消す口。
@@ -106,16 +110,20 @@ final class AndroidStateStore implements LanRuntime.Storage {
     }
     /**
      * 起動のときに 2 つ目以降の枠を立ち直らせる。この回では LanController から呼ばない。
+     * 呼んでよいのは、起動のとき、2 つ目以降の保存を開く前に、作業スレッドでだけ（04 §8.4）。断っても 1 つ目の保存は開ける。
      * <p>
      * Recovers the second and later slots at start. This round does not call it from LanController.
+     * Call it only at start, before opening any second or later store, on the worker thread (04 §8.4). Even when it refuses, the first store opens.
      */
     static void recoverGroups(Context host)throws Exception {inventory(host).recover(MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE);}
     /**
-     * 空いた枠を目録に書いてから、その保存を開く。この回では LanController から呼ばない。
+     * 空いた枠を目録に書いてから、その保存を開く。開くのに失敗したら、枠を消して目録から外す。この回では LanController から呼ばない。
      * <p>
-     * Writes a free slot to the inventory, then opens its store. This round does not call it from LanController.
+     * Writes a free slot to the inventory, then opens its store. If opening fails, the slot is deleted and dropped from the inventory. This round does not call it from LanController.
      */
-    static AndroidStateStore addGroup(Context host)throws Exception {return new AndroidStateStore(host,inventory(host).reserve());}
+    static AndroidStateStore addGroup(Context host)throws Exception {
+        return inventory(host).add(slot->new AndroidStateStore(host,slot),MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE);
+    }
     /**
      * 2 つ目以降の枠を、そのディレクトリと別名だけ消して外す。この回では LanController から呼ばない。
      * <p>
