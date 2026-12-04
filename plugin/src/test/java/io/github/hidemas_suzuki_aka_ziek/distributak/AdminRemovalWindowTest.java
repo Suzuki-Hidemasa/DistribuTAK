@@ -312,11 +312,11 @@ public class AdminRemovalWindowTest {
         }
     }
     /**
-     * 消去の途中で保存先の消去が失敗しても、戻した鍵の覚えは消える。
+     * 消去の途中で保存先の消去が失敗しても、グループを手放し、戻した鍵の覚えもグループと一緒に手放す（段階 2 のボタンも出ない）。
      * <p>
-     * Even if erasing the storage fails midway, the restored-key memory is cleared.
+     * Even if erasing the storage fails midway, the group is released and the restored-key memory with it (the stage-2 button is not shown either).
      */
-    @Test public void failedEraseStillForgetsTheRestoredKey()throws Exception{
+    @Test public void failedEraseStillReleasesTheGroupWithTheRestoredMemory()throws Exception{
         try(var p=AdminRestoreStageOneTest.ready()){
             restored(p);
             var g=group(p.m);assertNotNull(g.restored.key());

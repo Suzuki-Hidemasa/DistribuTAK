@@ -72,6 +72,42 @@ public class RestoredMemoryStorageTest {
             assertNull(loaded.restored.key());assertEquals(1,loaded.restored.removed().size());assertArrayEquals(key(7),loaded.restored.removed().get(0));
         }
     }
+    /**
+     * 段階 1 の記録は 0 件か 2 件だけ。1 件の覚えは作れず、保存から読むときも断る（state-v6-migration.md）。
+     * <p>
+     * The stage-1 records are only 0 or 2. Memory with one record cannot be made and is refused when read from the save too (state-v6-migration.md).
+     */
+    @Test public void oneStageOneRecordIsRefused()throws Exception{
+        assertThrows(SecurityException.class,()->new LanGroup.RestoredMemory(key(7),List.of(new byte[]{1}),List.of()));
+        savedSix();
+        try(var loaded=six.storage().load(StorageGroupTest.CLOCK)){
+            loaded.restored=new LanGroup.RestoredMemory(io.github.hidemas_suzuki_aka_ziek.distributak.core.Crypto.ed25519Public(loaded.administratorSecret),List.of(),List.of());
+            six.storage().save(loaded);
+        }
+        // 段階 2 を待つ鍵の記録の件数（0）を 1 に書き換えると、読み込みを断る（この形では、件数の検査が無くても、続く値を長さ 0 の記録として読んで断る）。
+        // Rewriting the record count (0) of the pending key to 1 refuses the load (in this shape it would be refused even without the count check, as the following value is read as a zero-length record).
+        byte[] plain=six.f.envelope.open(six.f.state.value);
+        int count=plain.length-8;
+        assertEquals(0,ByteBuffer.wrap(plain).getInt(count));
+        ByteBuffer.wrap(plain).putInt(count,1);
+        six.f.state.value=six.f.envelope.seal(plain);
+        IOException refused=assertThrows(IOException.class,()->six.storage().load(StorageGroupTest.CLOCK));
+        assertEquals("戻した鍵の覚えが違います",refused.getMessage());
+    }
+    /**
+     * 外した鍵と同じ鍵を控えからもう一度戻すと、段階 2 を待つ鍵に入り、外した鍵の側からは消える（両方には入らない）。
+     * <p>
+     * Restoring from the backup again the same key as a removed key puts it as the key waiting for stage 2 and removes it from the removed keys (it is not in both).
+     */
+    @Test public void restoringARemovedKeyAgainLeavesItOnlyAsPending(){
+        var memory=LanGroup.RestoredMemory.EMPTY.withPending(key(1),List.of()).removingPending().withPending(key(2),List.of()).removingPending();
+        assertEquals(2,memory.removed().size());
+        var again=memory.withPending(key(1),List.of());
+        assertArrayEquals(key(1),again.key());
+        assertEquals(1,again.removed().size());assertArrayEquals(key(2),again.removed().get(0));
+        var moved=again.removingPending();
+        assertNull(moved.key());assertEquals(2,moved.removed().size());assertArrayEquals(key(1),moved.removed().get(1));
+    }
     @Test public void removedKeysAreBoundedOldestFirst(){
         var memory=LanGroup.RestoredMemory.EMPTY;
         for(int i=0;i<LanGroup.RestoredMemory.MAX_REMOVED+2;i++)memory=memory.withPending(key(i+1),List.of()).removingPending();

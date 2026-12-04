@@ -74,7 +74,7 @@ final class LanGroup implements AutoCloseable {
         static final RestoredMemory EMPTY=new RestoredMemory(null,List.of(),List.of());
         private final byte[] key;private final List<byte[]> records,removed;
         RestoredMemory(byte[] key,List<byte[]> records,List<byte[]> removed){
-            if(key!=null&&key.length!=32||key==null&&!records.isEmpty()||records.size()>2||removed.size()>MAX_REMOVED)throw new SecurityException("戻した鍵の覚えが違います");
+            if(key!=null&&key.length!=32||key==null&&!records.isEmpty()||records.size()==1||records.size()>2||removed.size()>MAX_REMOVED)throw new SecurityException("戻した鍵の覚えが違います");
             for(byte[] record:records)if(record.length==0||record.length>io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.DhtWire.MAX_TRANSFER_BYTES)throw new SecurityException("戻した鍵の覚えが違います");
             for(int i=0;i<removed.size();i++){
                 if(removed.get(i).length!=32)throw new SecurityException("戻した鍵の覚えが違います");
@@ -88,9 +88,12 @@ final class LanGroup implements AutoCloseable {
         List<byte[]> records(){var r=new ArrayList<byte[]>();for(byte[] record:records)r.add(record.clone());return r;}
         List<byte[]> removed(){var d=new ArrayList<byte[]>();for(byte[] k:removed)d.add(k.clone());return d;}
         boolean empty(){return key==null&&removed.isEmpty();}
-        // 段階 2 を待つ鍵として入れる（外した鍵の一覧は保つ）。
-        // Sets the key waiting for stage 2 (the removed keys are kept).
-        RestoredMemory withPending(byte[] value,List<byte[]> stageOneRecords){return new RestoredMemory(value,stageOneRecords,removed);}
+        // 段階 2 を待つ鍵として入れる（外した鍵の一覧は保つ。同じ鍵を控えからもう一度戻したときは、外した鍵の側から消す）。
+        // Sets the key waiting for stage 2 (the removed keys are kept; when the same key is restored from the backup again, it is removed from the removed keys).
+        RestoredMemory withPending(byte[] value,List<byte[]> stageOneRecords){
+            var d=new ArrayList<byte[]>();for(byte[] k:removed)if(!Arrays.equals(k,value))d.add(k);
+            return new RestoredMemory(value,stageOneRecords,d);
+        }
         // 段階 2 を待つ鍵を忘れる（外した鍵の一覧は保つ）。
         // Forgets the key waiting for stage 2 (the removed keys are kept).
         RestoredMemory withoutPending(){return key==null?this:new RestoredMemory(null,List.of(),removed);}
@@ -114,7 +117,7 @@ final class LanGroup implements AutoCloseable {
             if(in.readUnsignedByte()!=RESTORED_TAG)throw new IOException("保存した記録に余分な値があります");
             byte[] value=null;var records=new ArrayList<byte[]>();
             if(in.readBoolean()){
-                value=LanGroup.key(in,32);int count=in.readInt();if(count<0||count>2)throw new IOException("戻した鍵の覚えが違います");
+                value=LanGroup.key(in,32);int count=in.readInt();if(count<0||count==1||count>2)throw new IOException("戻した鍵の覚えが違います");
                 for(int i=0;i<count;i++){
                     byte[] record=bytes(in);
                     // 構文と外側の署名だけを確かめる（期限は見ない。24 時間を過ぎても段階 2 は進められる）。

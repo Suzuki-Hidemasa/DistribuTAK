@@ -197,6 +197,9 @@ final class VersionSixStorage {
             this.removesAdministrator=removesAdministrator;this.dropsPeer=dropsPeer;this.replacement=replacement;this.restored=restored;
         }
         static Effects of(LanGroup group,ManagementState candidate){
+            // 管理者でなく、保存の相手も戻した鍵の覚えも無い端末では、どれも変わらないので鎖の復元を省く。
+            // On a device that is not an administrator and has neither a saved peer nor restored-key memory, nothing changes, so the chain restore is skipped.
+            if(!group.isAdministrator()&&group.peerCertificate==null&&group.restored.empty())return new Effects(false,false,null,group.restored);
             var state=LanGroup.restore(group.groupId,group.urlAdmin,candidate.snapshot,group.clock);
             try{
                 var list=state.administrators();var restored=group.restored;byte[] pending=restored.key();

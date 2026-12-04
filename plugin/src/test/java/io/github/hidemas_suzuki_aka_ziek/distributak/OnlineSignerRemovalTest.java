@@ -108,29 +108,41 @@ public class OnlineSignerRemovalTest {
      * As when the peer's FIRST arrives between the slot switch and the N+2 commit (04 §4.5), the save path ({@code VersionSixStorage.prepare}) drops the peer.
      * Once the dropping save has finished, it returns with M's periodic processing stopped (before the peer is saved again).
      */
-    static AdminRecords.Record dropDuringOnlineStageTwo(UnknownOnlineTest.Pair p)throws Exception{
+    static AdminRecords.Record dropDuringOnlineStageTwo(UnknownOnlineTest.Pair p)throws Exception{return dropDuringOnlineStageTwo(p,p.m,false);}
+    /**
+     * node の側で捨てる形を作る。everySave なら、捨てるまで node の保存の候補のたびに枠を戻す（受ける側では、N+2 の前にほかの保存が入りうるため）。
+     * <p>
+     * Makes the dropping shape on node's side. With everySave, the slot is put back before every candidate save of node until the drop (on the receiving side other saves may come before N+2).
+     */
+    static AdminRecords.Record dropDuringOnlineStageTwo(UnknownOnlineTest.Pair p,LanControllerHarness node,boolean everySave)throws Exception{
         AdminRemovalWindowTest.restored(p);
-        var old=group(p.m).peerCertificate;
+        var old=group(node).peerCertificate;
         var armed=new java.util.concurrent.atomic.AtomicBoolean(true);var dropped=new java.util.concurrent.atomic.AtomicBoolean();
         // 名簿の出し直した証明書は差し替え先になるので（04 §4.5）、捨てる形を作るため、名簿の同じ身元の項目も出し直す前の証明書に戻す。
         // The reissued certificate in the roster is a replacement (04 §4.5), so to make the dropping shape the roster entry of the same identity is put back to the certificate from before the reissue too.
-        p.m.disk.beforeCandidateSave=()->{
-            try{if(armed.getAndSet(false)){var g=group(p.m);g.peerCertificate=old;rosterWith(g,old);}}catch(Exception e){throw new IllegalStateException(e);}
+        node.disk.beforeCandidateSave=()->{
+            try{
+                if((everySave&&!dropped.get())||armed.getAndSet(false)){var g=group(node);g.peerCertificate=old;if(g.management!=null){rosterWith(g,old);}}
+            }catch(Exception e){throw new IllegalStateException(e);}
         };
-        p.m.disk.afterCandidateSave=snapshot->{
-            try{if(group(p.m).signerRemovedPeerForgotten){dropped.set(true);}}catch(Exception e){throw new IllegalStateException(e);}
+        node.disk.afterCandidateSave=snapshot->{
+            try{if(group(node).signerRemovedPeerForgotten){dropped.set(true);}}catch(Exception e){throw new IllegalStateException(e);}
         };
         AdminRemovalWindowTest.confirmStageTwo(p);
         long end=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(8);
         while(!dropped.get()){
             assertTrue("drop timed out",System.nanoTime()<end);
-            for(var node:java.util.List.of(p.a,p.m)){node.offset.addAndGet(100_000_000L);node.tick();if(dropped.get()){break;}}
+            for(var each:java.util.List.of(p.a,p.m)){each.offset.addAndGet(100_000_000L);each.tick();if(dropped.get()){break;}}
             Thread.sleep(5);
         }
-        p.m.disk.beforeCandidateSave=null;p.m.disk.afterCandidateSave=null;
-        var m=group(p.m);
-        assertNull(m.peerCertificate);assertTrue(m.signerRemovedPeerForgotten);
-        try(var saved=p.m.disk.load(p.wall)){assertNull(saved.peerCertificate);}
+        node.disk.beforeCandidateSave=null;node.disk.afterCandidateSave=null;
+        // 受ける側では、捨てた受け取りと同じ定期の処理の中で登録し直すことがあるので、捨てたことは保存のときの印（dropped）だけで確かめる。
+        // On the receiving side the peer may be registered again within the same periodic processing as the dropping receipt, so the drop is checked only by the mark at save time (dropped).
+        if(!everySave){
+            var g=group(node);
+            assertNull(g.peerCertificate);assertTrue(g.signerRemovedPeerForgotten);
+            try(var saved=node.disk.load(p.wall)){assertNull(saved.peerCertificate);}
+        }
         return old;
     }
     // メモリの名簿で、certificate と同じ身元の項目を certificate に置き換える（試験で作る形）。
@@ -206,11 +218,38 @@ public class OnlineSignerRemovalTest {
         }
     }
     /**
-     * 決定 B（起動し直したとき。2026-12-05 の利用者の決定で、今の動きのままとし、戻った端末には招待から入り直してもらう）: 捨てたあと、保存し直す前に ATAK を起動し直すと、口の期待と核の表が消え、保存の枠も空なので、
-     * 起動し直した側からは接続を始めず、相手が接続し直しても握手を受けない。保存の相手は戻らず、入り直しが要る。捨てた印は保存しないので、捨てた文も出ない。
+     * 受ける側の実際の道（04 §4.5）: 元の端末（A）が、枠を替える前に N+2 を受ける。同じ候補で自分の管理者の鍵が外れ、保存の相手（M。戻した鍵の署名）も捨てる。
+     * 口が生きている間は、次の定期の処理で決定 B の動きで M を登録し直し、セッションも続く。捨てた記録は 1 回出る。
      * <p>
-     * Decision B (after a restart; by the user's decision of 2026-12-05 the current behaviour stays, and the returning device rejoins from an invitation): if ATAK restarts after the drop and before the peer is saved again, the endpoint's expectation and the core table are gone
-     * and the saved slot is empty, so the restarted side neither starts a connection nor accepts the handshake when the peer reconnects. The saved peer does not come back and a rejoin is needed.
+     * The receiving side's actual path (04 §4.5): the original device (A) receives N+2 before switching its slot. In the same candidate its own administrator key is removed and the saved peer (M, signed by the restored key) is dropped.
+     * While the endpoint stays up, the next periodic processing registers M again by decision B and the session continues. The drop is logged once.
+     */
+    @Test public void receivingSideDropsWithItsOwnRemovalAndRegistersAgainWhileRunning()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            byte[] restored=Crypto.ed25519Public(group(p.a).administratorSecret);
+            var old=dropDuringOnlineStageTwo(p,p.a,true);
+            assertTrue(Crypto.equal(old.signer(),restored));
+            assertFalse(group(p.a).isAdministrator());
+            LanProofRenewalTest.until(()->group(p.a).peerCertificate!=null,p.a,p.m);
+            AdminRemovalWindowTest.ticks(5,p.a,p.m);
+            registeredAgain(p.a,old,restored);
+            assertFalse(group(p.a).isAdministrator());
+            assertEquals(1,AdminRemovalWindowTest.logs(p.a,DROPPED));
+            LanProofRenewalTest.until(()->p.a.endpoint().isEstablished(group(p.m).id())&&p.m.endpoint().isEstablished(group(p.a).id()),p.a,p.m);
+            // N+2 を受けて管理者でなくなった A も、招待を読むと「所属済みです」で断られ、保存も口も変わらない（04 §4.5）。
+            // A, no longer an administrator after receiving N+2, is also refused with "所属済みです" when reading an invitation, and neither the save nor the endpoint changes (04 §4.5).
+            var endpoint=p.a.endpoint();byte[] before=p.a.disk.state.value.clone();
+            p.a.controller.join(p.a.unreachable(),p.a.controller.ticket());p.a.drain();
+            assertTrue(p.a.ui.last.text,p.a.ui.last.text.contains("所属済みです"));
+            assertSame(endpoint,p.a.endpoint());assertArrayEquals(before,p.a.disk.state.value);
+        }
+    }
+    /**
+     * 決定 B（起動し直したとき。2026-12-05 の利用者の決定で、今の動きのまま。戻った端末が今どうなるかは {@code returningDeviceAfterRestartHasNoWayBackForNow}）: 捨てたあと、保存し直す前に ATAK を起動し直すと、口の期待と核の表が消え、保存の枠も空なので、
+     * 起動し直した側からは接続を始めず、相手が接続し直しても握手を受けない。保存の相手は戻らない。捨てた印は保存しないので、捨てた文も出ない。
+     * <p>
+     * Decision B (after a restart; by the user's decision of 2026-12-05 the current behaviour stays; what happens to the returning device now is in {@code returningDeviceAfterRestartHasNoWayBackForNow}): if ATAK restarts after the drop and before the peer is saved again, the endpoint's expectation and the core table are gone
+     * and the saved slot is empty, so the restarted side neither starts a connection nor accepts the handshake when the peer reconnects. The saved peer does not come back.
      * The dropped mark is not saved, so the drop text is not shown either.
      */
     @Test public void droppedPeerDoesNotComeBackAfterRestart()throws Exception{
@@ -227,6 +266,42 @@ public class OnlineSignerRemovalTest {
                 for(int i=0;i<20;i++){p.a.offset.addAndGet(1_000_000_000L);again.offset.addAndGet(1_000_000_000L);AdminRemovalWindowTest.ticks(3,p.a,again);}
                 assertNull(group(again).peerCertificate);assertTrue(again.endpoint().knownPeers().isEmpty());
                 assertFalse(p.a.endpoint().isEstablished(group(again).id()));
+            }
+        }
+    }
+    /**
+     * 起動し直したあとの戻った端末（A。自分の証明書は有効）の今の動き（04 §4.5・§8.1 (c)）。ここでの A は N+2 を受けていない元の端末で、手元ではまだ管理者（N+2 を受けた形は {@code receivingSideDropsWithItsOwnRemovalAndRegistersAgainWhileRunning}）。A は保存済みのメンバーで、証明書の期限切れも新しい鍵の印も立たないので、
+     * 招待を読んでも、中身を見る前に「所属済みです」で断られ、保存も口も変わらない（同じ身元で入り直す道は無い）。
+     * また、外したあとの管理者（M）は、保存の枠が空でも招待を作れない（一覧の版が起点から進んだため、招待の起点の添えた署名の照合に落ち、固定文で止まる。この PR より前からの動き）。
+     * このため、今は製品の中で戻る道が無い（復旧の道は未決。04 §4.5）。
+     * <p>
+     * Current behaviour of the returning device (A, whose own certificate is valid) after a restart (04 §4.5, §8.1 (c)). Here A is the original device that has not received N+2 and is still an administrator locally (the shape that received N+2 is {@code receivingSideDropsWithItsOwnRemovalAndRegistersAgainWhileRunning}). A is a saved member and neither the certificate-expired nor the newer-key mark is set,
+     * so reading an invitation is refused with "所属済みです" before its contents are looked at, and neither the save nor the endpoint changes (there is no way to rejoin with the same identity).
+     * Also, the administrator after the removal (M) cannot make an invitation even with an empty saved slot (the list version has moved on from the anchor, so the check of the invitation anchor's attached signature fails and it stops with the fixed text; behaviour from before this PR).
+     * So, for now, there is no way back inside the product (the recovery path is open, 04 §4.5).
+     */
+    @Test public void returningDeviceAfterRestartHasNoWayBackForNow()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            dropDuringOnlineStageTwo(p);
+            p.m.controller.close();p.m.drain();
+            try(var again=new LanControllerHarness(p.m.disk,CotPort.NONE,p.wall)){
+                AdminRemovalWindowTest.ticks(5,p.a,again);
+                assertNull(group(again).peerCertificate);assertTrue(group(p.a).isAdministrator());
+                var endpoint=p.a.endpoint();byte[] before=p.a.disk.state.value.clone();
+                assertFalse(p.a.ui.last.rejoin);
+                p.a.controller.join(p.a.unreachable(),p.a.controller.ticket());p.a.drain();
+                assertTrue(p.a.ui.last.text,p.a.ui.last.text.contains("所属済みです"));
+                assertSame(endpoint,p.a.endpoint());assertArrayEquals(before,p.a.disk.state.value);
+                // 管理者（M）は、ふつうの招待も入り直しの招待も作れない。
+                // The administrator (M) can make neither an ordinary nor a rejoin invitation.
+                assertTrue(group(again).isAdministrator());
+                for(boolean rejoin:new boolean[]{false,true}){
+                    again.ui.pixels=null;
+                    if(rejoin){again.controller.showRejoinInvitation(again.controller.ticket(),512);}else{again.controller.showInvitation(again.controller.ticket());}
+                    again.drain();
+                    assertNull(again.ui.pixels);
+                    assertTrue(again.ui.last.text,again.ui.last.text.contains("招待を止めました。形式の切り替えを確かめてください"));
+                }
             }
         }
     }

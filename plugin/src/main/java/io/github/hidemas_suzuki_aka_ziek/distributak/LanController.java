@@ -675,7 +675,9 @@ final class LanController implements AutoCloseable {
     static final String STAGE_TWO_PEERS="切り替えを待つ接続中の相手: ";
     // 保存した相手の証明書の署名者が一覧から外れ、その相手を保存から捨てたときの文（04 §4.5・§8.1）。
     // Text shown when the signer of the saved peer's certificate left the list and that peer was dropped from the saved state (04 §4.5 and §8.1).
-    static final String SIGNER_REMOVED_PEER="保存した相手の証明書は外した管理者の署名のため、相手の登録を消しました。同じ相手が新しい証明書でつながっていれば、自動で登録し直します。そうでなければ、その相手は入り直しが要ります";
+    // 同じ身元の入り直しは「所属済みです」で断られるので、入り直しとは書かない（OnlineSignerRemovalTest）。
+    // A rejoin with the same identity is refused with "所属済みです", so it does not say rejoin (OnlineSignerRemovalTest).
+    static final String SIGNER_REMOVED_PEER="保存した相手の証明書は外した管理者の署名のため、相手の登録を消しました。同じ相手が新しい証明書でつながっていれば、自動で登録し直します。そうでなければ、その相手は同じ身元では戻れません";
     private long restoredAt;
     // restoredAt を今の段階 2 の対象に合わせて測り始めたか。
     // Whether restoredAt has been started for the current stage-2 target.
@@ -704,8 +706,8 @@ final class LanController implements AutoCloseable {
         String text="戻した鍵を管理者から外します。外したあと、自動で次の版も出します。\n"+STAGE_TWO_PEERS+online+" 件。ほかの相手は、あとで入り直しが要ります。";
         main.accept(()->{if(confirmation==token&&accepts(ticket))ui.confirmManagement(token,"段階 2 へ進みますか",text);});
     });}
-    // 段階 2 の N+2 を出し終えた。戻した鍵の覚えを消し、N+3 は決まりに任せる（04 §8.1）。
-    // Stage 2 published N+2. Forget the restored key and leave N+3 to the rule (04 §8.1).
+    // 段階 2 の N+2 を出し終えた。待ちの時間の印を戻し、N+3 は決まりに任せる（戻した鍵の覚えは、N+2 の保存の中で外した鍵へ移っている。04 §8.1）。
+    // Stage 2 published N+2. Reset the wait-time mark and leave N+3 to the rule (the restored-key memory has moved to the removed keys inside the N+2 save, 04 §8.1).
     private void finishStageTwo(){
         forgetRestored();stageTwoFinished=true;log("LAN_ADMIN_RESTORE_STAGE_TWO");
         message="戻した鍵を管理者から外しました。続けて次の版を出します";
@@ -794,7 +796,9 @@ final class LanController implements AutoCloseable {
     // 外したはずの戻した鍵のうち、最新の一覧に戻ったもの（古い順の最初）。無ければ null。
     // The first (oldest) removed restored key that is back in the latest list, or null.
     private byte[] returnedRestoredKey(){
-        if(group==null)return null;
+        // 外した鍵の覚えが空なら、一覧を見ずに返す（publish のたびに呼ばれる）。
+        // When the removed-key memory is empty, return without looking at the list (called on every publish).
+        if(group==null||group.restored.removed().isEmpty())return null;
         var latest=group.state.administrators();
         for(byte[] key:group.restored.removed())if(latest.hasEntry(key))return key;
         return null;
@@ -1596,8 +1600,8 @@ final class LanController implements AutoCloseable {
     private void eraseInternal()throws Exception {
         reconnect.stop();
         generation.incrementAndGet();
-        // 消去が途中で失敗しても、戻した鍵の覚えは消す。
-        // Clear the restored-key memory even if erasing fails midway.
+        // 消去が途中で失敗しても、段階 2 の待ちの時間の印を戻し、グループを手放す（戻した鍵の覚えはグループと一緒に手放す）。
+        // Even if erasing fails midway, reset the stage-2 wait-time mark and release the group (the restored-key memory is released with the group).
         try{store=runtime.stores.erase(this::stopNetwork,this::releaseGroup);}
         finally{forgetRestored();stopNetwork();releaseGroup();}
         if(wifi==null)wifi=runtime.network.open(()->enqueue(this::networkChanged));
@@ -1681,17 +1685,19 @@ final class LanController implements AutoCloseable {
                 try{if(permits(CorePersistenceCoordinator.Operation.CATCH_UP)){if(session==null)sync.disconnected(id);else sync.connected(id,session);}}
                 finally{Crypto.wipe(id);Crypto.wipe(session);}
             }
-            // 署名者が外れて保存の相手を捨てたら、その相手とのセッションは確立していない扱いにする（04 §4.5）。
-            // 同じ身元が有効な新しい証明書で残っていれば、下で保存し直す前に記録するため、相手を保存し直す処理より先に見る。
-            // When the saved peer was dropped because its signer left, treat the session with it as not established (04 §4.5).
-            // This is checked before the peer is saved again below, so that the drop is logged even when the same identity remains with a valid new certificate.
             // 署名者が外れた保存の相手を、出し直しの証明書（更新待ちか名簿）へ差し替えて保存したら、口の期待もその証明書へ替える（04 §4.5）。
+            // 替えるのに失敗したら記録だけにし、やり直さない（保存の相手は差し替えた証明書なので、口を開き直すとき、その証明書から期待を入れ直す）。
             // When the saved peer whose signer left was replaced with its reissued certificate (pending renewal or roster), the endpoint's expectation is switched to that certificate too (04 §4.5).
+            // If switching fails, it is only logged and not retried (the saved peer is the replacement certificate, so the expectation is set again from it when the endpoint is reopened).
             if(group.signerRemovedPeerReplaced&&group.peerCertificate!=null&&endpoint!=null){
                 group.signerRemovedPeerReplaced=false;
                 try{endpoint.expectPeerCertificate(group.peerCertificate);log("LAN_SIGNER_REMOVED_PEER_REPLACED");}
                 catch(RuntimeException failure){log("LAN_SIGNER_REMOVED_PEER_REPLACE_FAILED");}
             }
+            // 署名者が外れて保存の相手を捨てたら、その相手とのセッションは確立していない扱いにする（04 §4.5）。
+            // 同じ身元が有効な新しい証明書で残っていれば、下で保存し直す前に記録するため、相手を保存し直す処理より先に見る。
+            // When the saved peer was dropped because its signer left, treat the session with it as not established (04 §4.5).
+            // This is checked before the peer is saved again below, so that the drop is logged even when the same identity remains with a valid new certificate.
             if(group.peerCertificate==null&&group.signerRemovedPeerForgotten&&peerInCore){established=false;peerInCore=false;log("LAN_SIGNER_REMOVED_PEER");}
             if(!peers.isEmpty()) {
                 var peer=peers.get(0);

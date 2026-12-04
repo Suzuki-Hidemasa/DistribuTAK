@@ -312,4 +312,96 @@ public class RemovedSignerPeerTest {
             }
         }
     }
+    /**
+     * 停止印を消す前に止まった形（04 §4.5・§8.1）: 受けた管理者の一覧（N+2）の保存は停止印（ACTIVE）を書かず、書くのは受けた失効の保存など（立て直し・上限の印も）。読み込みは印が ACTIVE のときだけ、保存した中身を符号化し直して印の digest と比べる。
+     * そこで、受けた N+2 で捨てる・差し替える・覚えを移したあと、次に受けた失効の保存で停止印を消す（{@code clear}）前に止め、読み直しても止まらない（符号化し直した形が合う）ことを確かめる。
+     * <p>
+     * The shape that stops before the stop marker is cleared (04 §4.5 and §8.1): saving a received administrator list (N+2) does not write the stop marker (ACTIVE); a received revocation save and the like (also recovery and the limit sentinel) do. Only while the marker is ACTIVE does the load re-encode the saved content and compare it with the marker's digest.
+     * So after the received N+2 dropped, replaced or moved the memory, the next received revocation save is stopped before the stop marker is cleared ({@code clear}), and reloading must not stop (the re-encoded shape matches).
+     */
+    static CorePersistenceCoordinator.PersistenceHooks stopBeforeClear(CorePersistenceCoordinator.PersistenceHooks delegate){
+        return new CorePersistenceCoordinator.PersistenceHooks(){
+            public void active(CorePersistenceCoordinator.PersistenceRequest request){delegate.active(request);}
+            public void save(CorePersistenceCoordinator.PersistenceRequest request){delegate.save(request);}
+            public void save(AdminRecordStore.Snapshot snapshot){delegate.save(snapshot);}
+            // 停止印を消さずに戻る（止まった形）。
+            // Returns without clearing the stop marker (the stopped shape).
+            public void clear(CorePersistenceCoordinator.PersistenceRequest request){}
+            public void stopped(CorePersistenceCoordinator.StopReason reason){delegate.stopped(reason);}
+        };
+    }
+    // B の署名で、関係の無い鍵を 1 つ失効させる次の失効の一覧を受け、停止印を消す前に止める。
+    // Receives the next revocation list (signed by B) revoking one unrelated key, and stops before the stop marker is cleared.
+    static void receiveRevocationAndStopBeforeClear(RosterExchangeTest.Pair p,LanGroup group,LanControllerHarness.Disk disk)throws Exception{
+        var revocations=AdminRecords.list(AdminRecords.Kind.REVOCATIONS,group.groupId,group.state.revocations().version()+1,StorageGroupTest.NOW,
+                List.of(StoredUpdatesTest.key(150)),p.b.administratorSecret);
+        assertTrue(coordinator(p,group).receiveRevocations(revocations,stopBeforeClear(disk.persistenceHooks(group))));
+        assertEquals(StopMarker.Status.ACTIVE,disk.stopMarker.marker().inspect().status());
+    }
+    @Test public void droppedPeerAndMovedMemoryMatchTheActiveMarkerAfterAStopBeforeClear()throws Exception{
+        try(var p=new RosterExchangeTest.Pair()){
+            var disk=new LanControllerHarness.Disk(54340);
+            try(var member=member(p,disk)){
+                // 段階 2 を待つ鍵として A の管理者の鍵を覚える（N+2 で外れるので、保存の中で外した鍵へ移る）。
+                // Remember A's administrator key as the key waiting for stage 2 (N+2 removes it, so the save moves it to the removed keys).
+                byte[] removed=Crypto.ed25519Public(p.a.administratorSecret);
+                member.restored=LanGroup.RestoredMemory.EMPTY.withPending(removed,List.of());disk.save(member);
+                long version=member.state.administrators().version();
+                assertTrue(coordinator(p,member).receiveAdministrators(withoutA(p),disk.persistenceHooks(member)));
+                assertNull(member.peerCertificate);assertNull(member.restored.key());
+                long revoked=member.state.revocations().version()+1;
+                receiveRevocationAndStopBeforeClear(p,member,disk);
+                try(var loaded=disk.load(p.wall)){
+                    assertFalse("blocked",loaded.storageBlocked);assertEquals(version+1,loaded.state.administrators().version());
+                    assertEquals(revoked,loaded.state.revocations().version());
+                    assertNull(loaded.peerCertificate);assertNull(loaded.restored.key());
+                    assertEquals(1,loaded.restored.removed().size());assertArrayEquals(removed,loaded.restored.removed().get(0));
+                }
+                assertEquals(StopMarker.Status.CLEAR,disk.stopMarker.marker().inspect().status());
+            }
+        }
+    }
+    /**
+     * 覚えを移す保存そのものが停止印の付いた保存の形: メモリだけで、段階 2 を待つ鍵に一覧に無い鍵を入れ、受けた失効の保存の中で外した鍵へ移させ、停止印を消す前に止める。
+     * 読み直しても止まらず、鍵は外した鍵にある。
+     * <p>
+     * The shape where the save that moves the memory is itself the marked save: in memory only, a key absent from the list is set as the key waiting for stage 2, the received revocation save moves it to the removed keys, and processing stops before the stop marker is cleared.
+     * Reloading does not stop, and the key is among the removed keys.
+     */
+    @Test public void memoryMovedInsideTheMarkedSaveMatchesTheActiveMarker()throws Exception{
+        try(var p=new RosterExchangeTest.Pair()){
+            var disk=new LanControllerHarness.Disk(54342);
+            try(var member=member(p,disk)){
+                byte[] absent=StoredUpdatesTest.key(151);
+                byte[] removed=Crypto.ed25519Public(absent);
+                assertFalse(member.state.administrators().hasEntry(removed));
+                member.restored=LanGroup.RestoredMemory.EMPTY.withPending(removed,List.of());
+                receiveRevocationAndStopBeforeClear(p,member,disk);
+                assertNull(member.restored.key());
+                try(var loaded=disk.load(p.wall)){
+                    assertFalse("blocked",loaded.storageBlocked);
+                    assertNull(loaded.restored.key());
+                    assertEquals(1,loaded.restored.removed().size());assertArrayEquals(removed,loaded.restored.removed().get(0));
+                }
+                assertEquals(StopMarker.Status.CLEAR,disk.stopMarker.marker().inspect().status());
+            }
+        }
+    }
+    @Test public void replacedPeerMatchesTheActiveMarkerAfterAStopBeforeClear()throws Exception{
+        try(var p=new RosterExchangeTest.Pair()){
+            var disk=new LanControllerHarness.Disk(54341);
+            try(var b=administrator(p,disk)){
+                var renewal=AdminRecords.decode(LanGroup.renewalCertificate(b.pendingRenewal(p.a.id())));
+                long version=b.state.administrators().version();
+                assertTrue(coordinator(p,b).receiveAdministrators(withoutA(p),disk.persistenceHooks(b)));
+                assertArrayEquals(renewal.encode(),b.peerCertificate.encode());
+                receiveRevocationAndStopBeforeClear(p,b,disk);
+                try(var loaded=disk.load(p.wall)){
+                    assertFalse("blocked",loaded.storageBlocked);assertEquals(version+1,loaded.state.administrators().version());
+                    assertArrayEquals(renewal.encode(),loaded.peerCertificate.encode());
+                }
+                assertEquals(StopMarker.Status.CLEAR,disk.stopMarker.marker().inspect().status());
+            }
+        }
+    }
 }
