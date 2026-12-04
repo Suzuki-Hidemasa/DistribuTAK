@@ -33,6 +33,12 @@ public final class AdminState {
         this.group=group.clone();this.urlAdmin=urlAdmin.clone();this.clock=java.util.Objects.requireNonNull(clock);
         this.store=java.util.Objects.requireNonNull(store);
     }
+    /**
+     * この状態の時計の今の時刻。署名する側（{@link AdminRestore}）が、証明書の期限の検査と同じ時計を使うためのもの。
+     * <p>
+     * The current time of this state's clock, so that a signer ({@link AdminRestore}) uses the same clock as the certificate expiry check.
+     */
+    long millis() { return clock.millis(); }
     public static final class ClockFailure extends SecurityException {ClockFailure(){super("一覧の署名の時刻が先すぎます");}}
     private void checkFuture(AdminRecords.Record r) {
         long now=clock.millis();

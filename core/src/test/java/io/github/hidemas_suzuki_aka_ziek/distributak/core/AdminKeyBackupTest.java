@@ -43,19 +43,25 @@ class AdminKeyBackupTest {
         }
     }
     @Test void onlyOwnBoundKeyCanBeExported() {
-        // 一覧にない鍵 / A key not in the list
+        // 一覧にない鍵
+        // A key not in the list
         assertThrows(IllegalArgumentException.class,()->AdminKeyBackup.export(other,list(bound(secret,identity)),memberId));
-        // 一覧に UNKNOWN で載る鍵 / A key listed as UNKNOWN
+        // 一覧に UNKNOWN で載る鍵
+        // A key listed as UNKNOWN
         assertThrows(IllegalArgumentException.class,()->AdminKeyBackup.export(secret,list(AdminBinding.unknown(Crypto.ed25519Public(secret))),memberId));
-        // 別のメンバーに結び付いた鍵 / A key bound to another member
+        // 別のメンバーに結び付いた鍵
+        // A key bound to another member
         byte[] otherMember=Crypto.blake2s(Crypto.ed25519Public(AdminRecordsTest.key(7)));
         assertThrows(IllegalArgumentException.class,()->AdminKeyBackup.export(secret,list(bound(secret,identity)),otherMember));
-        // 管理者の一覧でない記録 / A record that is not an administrator list
+        // 管理者の一覧でない記録
+        // A record that is not an administrator list
         var revocations=AdminRecords.initialRevocations(group,100,secret);
         assertThrows(IllegalArgumentException.class,()->AdminKeyBackup.export(secret,revocations,memberId));
-        // 長さの違う秘密 / A secret with the wrong length
+        // 長さの違う秘密
+        // A secret with the wrong length
         assertThrows(IllegalArgumentException.class,()->AdminKeyBackup.export(new byte[31],list(bound(secret,identity)),memberId));
-        // 渡した秘密は消さない（持ち主が消す） / The given secret is not wiped (the owner wipes it)
+        // 渡した秘密は消さない（持ち主が消す）
+        // The given secret is not wiped (the owner wipes it)
         assertSameSecret(filled(5),secret);
     }
     @Test void closeWipesTheSecret() {
@@ -64,6 +70,37 @@ class AdminKeyBackupTest {
         backup.close();
         assertThrows(IllegalStateException.class,backup::administratorSecret);
         assertArrayEquals(group,backup.groupId());
+    }
+    @Test void takeSecretReturnsTheSecretOnceAndClosesTheBackup() {
+        var backup=AdminKeyBackup.decode(GOLDEN);
+        byte[] taken=backup.takeSecret();
+        assertSameSecret(secret,taken);
+        // 取り出したら閉じる。もう一度取り出すことも、写しを作ることもできない。
+        // Taking closes the backup. Neither a second take nor a copy is possible.
+        assertThrows(IllegalStateException.class,backup::takeSecret);
+        assertThrows(IllegalStateException.class,backup::administratorSecret);
+        assertArrayEquals(group,backup.groupId());
+        Crypto.wipe(taken);
+    }
+    @Test void concurrentTakesYieldOnlyOneSecret() throws Exception {
+        for(int round=0;round<20;round++) {
+            var backup=AdminKeyBackup.decode(GOLDEN);
+            var start=new java.util.concurrent.CountDownLatch(1);
+            var taken=new java.util.concurrent.atomic.AtomicInteger();
+            var refused=new java.util.concurrent.atomic.AtomicInteger();
+            var threads=new java.util.ArrayList<Thread>();
+            for(int i=0;i<4;i++) {
+                var thread=new Thread(()->{
+                    try{start.await();Crypto.wipe(backup.takeSecret());taken.incrementAndGet();}
+                    catch(IllegalStateException closed){refused.incrementAndGet();}
+                    catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
+                });
+                threads.add(thread);thread.start();
+            }
+            start.countDown();
+            for(var thread:threads){thread.join();}
+            assertEquals(1,taken.get());assertEquals(3,refused.get());
+        }
     }
     @Test void checksumMismatchIsRejected() {
         assertThrows(SecurityException.class,()->AdminKeyBackup.decode(InvitationUrlGoldenTest.flipChecksum(GOLDEN)));
@@ -88,7 +125,8 @@ class AdminKeyBackupTest {
         assertThrows(IllegalArgumentException.class,()->AdminKeyBackup.decode(url("admin-key",key)));
         assertThrows(IllegalArgumentException.class,()->AdminKeyBackup.decode(url("admin-key",id)));
         assertThrows(IllegalArgumentException.class,()->AdminKeyBackup.decode(url("admin-key",Crypto.concat(key,varintField(2,(byte)1)))));
-        // 長さの上限にかからない、同じ長さの知らない項目 / An unknown field of the same length, which the length cap does not catch
+        // 長さの上限にかからない、同じ長さの知らない項目
+        // An unknown field of the same length, which the length cap does not catch
         assertThrows(IllegalArgumentException.class,()->AdminKeyBackup.decode(url("admin-key",Crypto.concat(key,bytesField(3,group)))));
         assertThrows(IllegalArgumentException.class,()->AdminKeyBackup.decode(url("admin-key",Crypto.concat(bytesField(1,new byte[31]),id))));
         assertThrows(IllegalArgumentException.class,()->AdminKeyBackup.decode(url("admin-key",Crypto.concat(key,bytesField(2,new byte[31])))));

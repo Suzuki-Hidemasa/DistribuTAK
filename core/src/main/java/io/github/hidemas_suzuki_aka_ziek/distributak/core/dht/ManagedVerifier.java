@@ -130,7 +130,12 @@ public final class ManagedVerifier {
         // Outer authority: the named version is trusted, its digest matches, and the signer is a current administrator.
         if(named==null)return ManagedVerdict.INVALID;
         if(!namedMatches)return ManagedVerdict.INVALID;
-        if(store&&!boundTo(currentSigner?latest:named,candidate.signer(),memberId))return ManagedVerdict.INVALID;
+        // 控えから戻した鍵で新しい鍵を足すだけの版（04 §4.5・§8.1）に限り、署名者の BOUND の対応とセッションの身元の照合を省く。ほかの検査はそのまま行う。
+        // 署名者が手元の最新の一覧に載るときだけ使う。外された鍵の同版の勝ち直しの枝には使わない。
+        // Only for a version that just adds a new key with a key restored from a backup (04 §4.5, §8.1), skip matching the signer's BOUND binding against the session identity. All other checks still run.
+        // It is used only while the signer is in the latest local list, never on the same-version win-back branch of a removed key.
+        if(store&&!boundTo(currentSigner?latest:named,candidate.signer(),memberId)
+                &&!(listKind&&!selfRemoval&&currentSigner&&restoredKeyAddition(candidate,inner,named,memberId)))return ManagedVerdict.INVALID;
         if(listKind){
             var verdict=judgeList(candidate,inner,latest);
             if(verdict!=null)return verdict;
@@ -157,6 +162,44 @@ public final class ManagedVerifier {
     private static boolean boundTo(AdminRecords.Record list,byte[] signer,byte[] memberId) {
         var binding=list.binding(signer);
         return binding!=null&&binding.state()==AdminBinding.State.BOUND&&Crypto.equal(binding.memberId(),memberId);
+    }
+
+    /**
+     * STORE の身元の照合の、ただ 1 つの例外（04 §4.5・§8.1。2026-12-04 の利用者の決定の案 A の段階 1）。次のすべてを満たすときだけ真。
+     * (1) 外側が一覧の版のちょうど 1 つ前の信頼済みの版 N を名指し、digest が一致する。
+     * (2) 内側と外側の署名者が同じ鍵 A で、A が N に BOUND で載り、その身元が送り手と違う。
+     * (3) N+1 は N のすべての鍵の対応（A を含む）を同じバイト列のまま持ち、新しく載った鍵はちょうど 1 つ。
+     * (4) 新しい鍵は BOUND で、その身元が送り手の認証済みの身元と同じ。
+     * 呼び手は、署名者 A が手元の最新の一覧に載ること（currentSigner）も求める。A が外された版のあとの同版の勝ち直しでは、この例外を使わない。
+     * 鎖と順位は、呼び手がほかの検査で確かめる。
+     * <p>
+     * The single exception to the STORE identity check (04 §4.5, §8.1, stage 1 of option A of the user's decision of 2026-12-04). True only when all of the following hold.
+     * (1) The outer layer names the trusted version N directly before the list's version, and the digest matches.
+     * (2) The inner and outer signers are the same key A, A is BOUND in N, and its identity differs from the sender.
+     * (3) N+1 keeps every key's binding of N (including A) as the same bytes, and exactly one key is new.
+     * (4) The new key is BOUND, and its identity equals the sender's authenticated identity.
+     * The caller also requires the signer A to be in the latest local list (currentSigner). This exception is not used for same-version win-back after a version that removed A.
+     * The chain and the rank are checked by the caller's other checks.
+     */
+    private static boolean restoredKeyAddition(ManagedDhtRecord candidate,AdminRecords.Record inner,AdminRecords.Record named,byte[] memberId) {
+        if(named==null||candidate.adminVersion()!=inner.version()-1||named.version()!=candidate.adminVersion()
+                ||!Crypto.equal(Crypto.blake2s(named.signedBytes()),candidate.adminDigest()))return false;
+        byte[] signer=candidate.signer();
+        if(!Crypto.equal(inner.signer(),signer))return false;
+        var restored=named.binding(signer);
+        if(restored==null||restored.state()!=AdminBinding.State.BOUND||Crypto.equal(restored.memberId(),memberId))return false;
+        if(inner.bindings().size()!=named.bindings().size()+1)return false;
+        for(var before:named.bindings()){
+            var after=inner.binding(before.administratorKey());
+            if(after==null||!Arrays.equals(before.encode(),after.encode()))return false;
+        }
+        AdminBinding added=null;
+        for(var binding:inner.bindings()){
+            if(named.binding(binding.administratorKey())!=null)continue;
+            if(added!=null)return false;
+            added=binding;
+        }
+        return added!=null&&added.state()==AdminBinding.State.BOUND&&Crypto.equal(added.memberId(),memberId);
     }
 
     private boolean tooFarAhead(long time){
