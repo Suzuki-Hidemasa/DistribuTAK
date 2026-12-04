@@ -1116,6 +1116,10 @@ final class LanController implements AutoCloseable {
                     group.state.verifyCertificate(joined.certificate(),joined.handshakeKey());
                     if(expected!=null){
                         // 入り直しの返事だけでは、相手の保存した証明書を進めない。
+                        // Do not advance the peer's saved certificate on the rejoin reply alone.
+                        // 案 (1)（04 §4.4）: その場で発行した証明書の鍵と求めの送り元へ、管理者から握手を始める予定を組む。
+                        // Option (1) (04 §4.4): plan an administrator-started handshake to the key of the certificate just issued and to the request's source.
+                        planRejoinStart(RejoinStart.issued(expected,joined.identityKey(),joined.handshakeKey(),joined.address(),runtime.nanos.getAsLong()));
                         message="相手の加入を認めました。接続するを押してください";
                         log("LAN_MEMBER_ISSUED");main.accept(()->{if(!stopped)ui.hideSensitive();});publish();return;
                     }
@@ -1361,6 +1365,7 @@ final class LanController implements AutoCloseable {
                 message="相手は失効しました";
             }
             keyMissed|=endpoint.sawNewerKeyVersion();if(preparation==null||!preparation.begun())renewPeer();showMemberFirst();
+            pollRejoinStart();
             if(group.peerCertificate!=null) {
                 boolean current=endpoint.isEstablished(Crypto.blake2s(group.peerCertificate.field(0)));
                 if(current&&!established){
@@ -1554,6 +1559,41 @@ final class LanController implements AutoCloseable {
         }
         memberFirst.entrySet().removeIf(entry->{if(retained.contains(entry.getKey()))return false;Crypto.wipe(entry.getValue().session);return true;});
     }
+    /**
+     * 入り直しのあとに管理者から始める握手の予定（メモリだけ）。
+     * <p>
+     * The plan for the administrator-started handshake after a rejoin (memory only).
+     */
+    private RejoinStart rejoinStart;
+    /**
+     * 入り直しの返事のあとの、管理者から始める握手の予定を置き換える（04 §4.4、DTAK-26 の案 (1)）。
+     * <p>
+     * Replaces the plan for the administrator-started handshake after a rejoin reply (04 §4.4, DTAK-26 option (1)).
+     *
+     * @param next 新しい予定。作らなかったときは null。The new plan, or null when none was made.
+     */
+    private void planRejoinStart(RejoinStart next){
+        if(rejoinStart!=null)rejoinStart.close();
+        rejoinStart=next;
+    }
+    /**
+     * 予定どおりに 1 通目を送り直す。セッションができたとき、90 秒たったとき、核が断ったときにやめる。
+     * 番地・鍵・例外の文は記録しない。
+     * <p>
+     * Resends the first message as planned. Stops when a session exists, after 90 seconds, or when the core refuses.
+     * Addresses, keys and exception texts are not logged.
+     */
+    private void pollRejoinStart(){
+        RejoinStart plan=rejoinStart;
+        if(plan==null||endpoint==null)return;
+        UdpEndpoint current=endpoint;byte[] peer=plan.peer();
+        try{
+            boolean first=!plan.sent();
+            boolean keep=!current.isEstablished(peer)&&plan.poll(runtime.nanos.getAsLong(),(id,key,address)->current.startDiscoveredIfPermitted(id,key,address));
+            if(first&&plan.sent())log("LAN_REJOIN_ADMIN_START");
+            if(!keep)planRejoinStart(null);
+        }finally{Crypto.wipe(peer);}
+    }
     private void startPeer(){
         if(group==null||endpoint==null||group.peerCertificate==null||!permits(CorePersistenceCoordinator.Operation.RECONNECT))return;
         byte[] peer=Crypto.blake2s(group.peerCertificate.field(0));
@@ -1602,6 +1642,9 @@ final class LanController implements AutoCloseable {
         if(roster!=null){roster.close();roster=null;}managedSessions=null;recoveringNetwork=false;
         persistence=null;managementUnion=null;managementClock=null;joining=false;proofRequests.close();
         for(var entry:memberFirst.values())Crypto.wipe(entry.session);memberFirst.clear();
+        // 入り直しのあとの管理者の始動の予定もメモリから消す。
+        // Also wipe the plan for the administrator start after a rejoin from memory.
+        planRejoinStart(null);
         for(byte[] session:deliverySessions.values())Crypto.wipe(session);deliverySessions.clear();
         // callbackは同じworkerへキューを置くだけなので、ここからcloseを待てる。
         generation.incrementAndGet();

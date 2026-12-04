@@ -2,30 +2,25 @@
 package io.github.hidemas_suzuki_aka_ziek.distributak;
 
 import io.github.hidemas_suzuki_aka_ziek.distributak.core.*;
+import java.net.InetSocketAddress;
 import org.junit.Test;
 import static org.junit.Assert.*;
 
 /**
- * DTAK-26 の未決: 現状の限界の記録。管理者とメンバーの両方の証明書が切れた場合に、
- * メンバーが入り直しても、今のコードでは二人の間の通信が戻らないことを確かめる。
- * 入り直しの返事に入るのはメンバー自身の新しい証明書だけで、メンバーが持つ管理者の枠は
- * 期限切れのまま引き継がれる（{@code LanGroup.rejoined}）。メンバーは枠が期限切れなので
- * 握手を始めず（{@code LanController.startPeer}）、管理者も相手の枠が期限切れなので始めない。
- * 案が決まったら、{@link #bothExpiredRejoinDoesNotRestoreCommunication} の期待を反転させる。
- * 比べるため、メンバーの証明書だけが切れた場合は同じ手順・同じ待ち時間で戻ることも確かめる。
- * 案 (1) の材料として、既存の核の口で管理者から握手を始めれば戻ることも確かめる。
+ * DTAK-26 の案 (1)（04 §4.4）: 管理者とメンバーの両方の証明書が切れた場合に、メンバーが入り直すと、
+ * 管理者が入り直しの返事のあとに握手を始めて、二人の間の通信が戻ることを確かめる。
+ * 管理者が始めるのは、その入り直しで発行した証明書の握手の鍵と、求めの送り元の番地だけで、
+ * 発行から 5 秒後に最初の 1 通目、そのあと 5 秒ごと、発行から 90 秒までにする（核の値と同じ）。
+ * 比べるため、メンバーの証明書だけが切れた場合も同じ手順で戻ることを確かめる。
+ * 今の限界として、管理者が途中で起動し直した場合と、管理者が保存した番地とメンバーの番地が違う場合は戻らないことも記録する。
  * <p>
- * DTAK-26 open item: a record of the current limitation. When both the administrator's and the
- * member's certificates have expired, communication between the two does not come back with the
- * current code even after the member rejoins. The rejoin reply carries only the member's own new
- * certificate, and the member's slot for the administrator is carried over still expired
- * ({@code LanGroup.rejoined}). The member does not start a handshake because the slot has expired
- * ({@code LanController.startPeer}), and the administrator does not start one because its slot for
- * the member has expired. Once an option is chosen, invert the expectation of
- * {@link #bothExpiredRejoinDoesNotRestoreCommunication}. For comparison, this also checks that
- * communication comes back with the same steps and the same wait when only the member's
- * certificate has expired. As material for option (1), it also checks that communication comes back
- * when the administrator starts a handshake through an existing core entry point.
+ * DTAK-26 option (1) (04 §4.4): when both the administrator's and the member's certificates have expired and the member
+ * rejoins, the administrator starts a handshake after the rejoin reply and communication between the two comes back.
+ * The administrator starts only to the handshake key of the certificate issued in that rejoin and to the request's source
+ * address: the first message 5 seconds after issuance, then every 5 seconds, until 90 seconds after issuance (the core's values).
+ * For comparison, this also checks that communication comes back with the same steps when only the member's certificate has expired.
+ * As current limitations, it records that communication does not come back when the administrator restarts midway, or when
+ * the address the administrator saved differs from the member's address.
  */
 public class LanBothCertificatesExpiredTest {
     static final long NOW=LanControllerHarness.CLOCK.millis();
@@ -52,59 +47,58 @@ public class LanBothCertificatesExpiredTest {
         return pair;
     }
     static LanGroup group(LanControllerHarness node)throws Exception{return LanBehaviourWiringTest.group(node);}
+    static Object plan(LanControllerHarness node)throws Exception{return LanControllerHarness.field(node.controller,"rejoinStart");}
+    static byte[][] ids(LanControllerHarness.Disk[] disks)throws Exception {
+        try(var admin=disks[0].load(LanControllerHarness.CLOCK);var member=disks[1].load(LanControllerHarness.CLOCK)){
+            return new byte[][]{admin.id(),member.id()};
+        }
+    }
+    /**
+     * 両方の側が、相手の新しい有効な証明書を保存し直したことを確かめる（メンバーの側は DTAK-25 の受ける道）。
+     * <p>
+     * Checks that both sides stored the peer's new valid certificate again (the member side is the DTAK-25 acceptance path).
+     */
+    static void bothSavedNewCertificates(LanControllerHarness.Disk[] disks,LanControllerHarness admin,LanControllerHarness member)throws Exception {
+        LanControllerHarness.until(()->{
+            try(var a=disks[0].load(LanControllerHarness.CLOCK);var m=disks[1].load(LanControllerHarness.CLOCK)){
+                return a.peerCertificate.expiresAt()>NOW&&m.peerCertificate.expiresAt()>NOW;
+            }
+        },admin,member);
+        try(var a=disks[0].load(LanControllerHarness.CLOCK);var m=disks[1].load(LanControllerHarness.CLOCK)){
+            assertArrayEquals(m.certificate.encode(),a.peerCertificate.encode());
+            assertArrayEquals(a.certificate.encode(),m.peerCertificate.encode());
+        }
+    }
+    /**
+     * 単調時計を進めながら待ち、どちらの側でもセッションができないことを確かめる（90 秒の予定を使い切る）。
+     * <p>
+     * Waits while advancing the monotonic clock and checks that neither side gets a session (using up the 90-second plan).
+     */
+    static void neverEstablished(LanControllerHarness admin,LanControllerHarness member,byte[] adminId,byte[] memberId)throws Exception {
+        var adminEndpoint=admin.endpoint();var memberEndpoint=member.endpoint();
+        for(int round=0;round<ROUNDS/ADVANCE_EVERY;round++){
+            admin.offset.addAndGet(SessionManager.RETRY_NANOS);member.offset.addAndGet(SessionManager.RETRY_NANOS);
+            for(int i=0;i<3;i++){admin.tick();member.tick();Thread.sleep(5);}
+            assertFalse(adminEndpoint.isEstablished(memberId));assertFalse(memberEndpoint.isEstablished(adminId));
+        }
+        // 90 秒を過ぎたので、予定は消えている。
+        // 90 seconds have passed, so the plan is gone.
+        assertNull(plan(admin));
+    }
 
     /**
-     * DTAK-26 の未決: 現状の限界の記録。両方が切れた場合は、入り直しのあとも握手が始まらず、通信が戻らない。
+     * DTAK-26 の案 (1): 両方が切れた場合も、入り直しのあとに管理者が握手を始めて通信が戻る。
      * <p>
-     * DTAK-26 open item: a record of the current limitation. When both have expired, no handshake
-     * starts even after the rejoin, and communication does not come back.
+     * DTAK-26 option (1): even when both have expired, the administrator starts a handshake after the rejoin and communication comes back.
      */
-    @Test public void bothExpiredRejoinDoesNotRestoreCommunication()throws Exception {run(true);}
+    @Test public void bothExpiredRejoinRestoresCommunication()throws Exception {run(true);}
     /**
-     * 比べるための正の対照: メンバーの証明書だけが切れた場合は、同じ手順・同じ待ち時間で通信が戻る。
+     * 比べるための正の対照: メンバーの証明書だけが切れた場合も、同じ手順で通信が戻る。
      * <p>
-     * Positive control for comparison: when only the member's certificate has expired, communication
-     * comes back with the same steps and the same wait.
+     * Positive control for comparison: when only the member's certificate has expired, communication also comes back with the same steps.
      */
     @Test public void memberOnlyExpiredRejoinRestoresCommunicationWithinSameBudget()throws Exception {run(false);}
 
-    /**
-     * DTAK-26 の案 (1) の材料（製品の動きではない）: 入り直しのあとで、試験が管理者の口から、メンバーの新しい握手の鍵と番地へ
-     * 既存の {@code UdpEndpoint.startDiscoveredIfPermitted} で握手を始めると、新しい暗号も核の新しい口も足さずに通信が戻り、
-     * 両方の側が相手の新しい証明書を保存し直すことを確かめる。今の製品のコードはこの呼び出しをしない。
-     * 案が決まったら、この試験は製品の動きの試験に置き換えるか消す。
-     * <p>
-     * Material for DTAK-26 option (1) (not product behaviour): after the rejoin, when the test starts a handshake from
-     * the administrator's endpoint to the member's new handshake key and address with the existing
-     * {@code UdpEndpoint.startDiscoveredIfPermitted}, communication comes back without any new cryptography or new core
-     * entry point, and both sides store the peer's new certificate again. The current product code does not make this call.
-     * Once an option is chosen, replace this test with a product behaviour test or remove it.
-     */
-    @Test public void option1MaterialAdministratorStartAfterRejoinRestoresCommunication()throws Exception {
-        var disks=bothExpiredPair();byte[] memberId;byte[] adminId;
-        try(var admin=disks[0].load(LanControllerHarness.CLOCK);var member=disks[1].load(LanControllerHarness.CLOCK)){memberId=member.id();adminId=admin.id();}
-        try(var admin=new LanControllerHarness(disks[0]);var member=new LanControllerHarness(disks[1])){
-            member.beginJoin(admin);
-            LanControllerHarness.until(()->!member.ui.last.busy&&member.ui.last.running,admin,member);
-            byte[] handshake;byte[] issued;
-            try(var saved=disks[1].load(LanControllerHarness.CLOCK)){handshake=saved.certificate.field(1);issued=saved.certificate.encode();}
-            var address=new java.net.InetSocketAddress(member.link.address,member.disk.port);
-            var adminEndpoint=admin.endpoint();var memberEndpoint=member.endpoint();
-            assertTrue(adminEndpoint.startDiscoveredIfPermitted(memberId,handshake,address));
-            LanControllerHarness.until(()->adminEndpoint.isEstablished(memberId)&&memberEndpoint.isEstablished(adminId),admin,member);
-            // 両方の側が、相手の新しい有効な証明書を保存し直す（メンバーの側は DTAK-25 の受ける道）。
-            // Both sides store the peer's new valid certificate again (the member side is the DTAK-25 acceptance path).
-            LanControllerHarness.until(()->{
-                try(var a=disks[0].load(LanControllerHarness.CLOCK);var m=disks[1].load(LanControllerHarness.CLOCK)){
-                    return a.peerCertificate.expiresAt()>NOW&&m.peerCertificate.expiresAt()>NOW;
-                }
-            },admin,member);
-            try(var a=disks[0].load(LanControllerHarness.CLOCK);var m=disks[1].load(LanControllerHarness.CLOCK)){
-                assertArrayEquals(issued,a.peerCertificate.encode());
-                assertArrayEquals(a.certificate.encode(),m.peerCertificate.encode());
-            }
-        }
-    }
     private void run(boolean bothExpired)throws Exception {
         var disks=bothExpired?bothExpiredPair():LanRejoinBehaviourTest.expiredPair();
         byte[] memberId,adminId,oldAdminCertificate,oldMemberCertificate;
@@ -123,9 +117,6 @@ public class LanBothCertificatesExpiredTest {
             assertNotNull(admin.endpoint());
             assertTrue(group(admin).certificate.expiresAt()>NOW);
             assertArrayEquals(oldMemberCertificate,group(admin).peerCertificate.encode());
-            try(var saved=disks[0].load(LanControllerHarness.CLOCK)){
-                assertTrue(saved.certificate.expiresAt()>NOW);assertArrayEquals(oldMemberCertificate,saved.peerCertificate.encode());
-            }
             // メンバーは入り直しの画面になっている。
             // The member shows the rejoin screen.
             assertTrue(member.ui.last.rejoin);assertFalse(member.ui.last.running);
@@ -139,54 +130,150 @@ public class LanBothCertificatesExpiredTest {
                 assertTrue(saved.certificate.expiresAt()>NOW);
                 assertArrayEquals(oldAdminCertificate,saved.peerCertificate.encode());
             }
+            // 返事の時点では、管理者はメンバーの保存した枠を書き換えない（2026-11-14 の決定）。
+            // At reply time the administrator does not rewrite the member's saved slot (the 2026-11-14 decision).
+            try(var saved=disks[0].load(LanControllerHarness.CLOCK)){assertArrayEquals(oldMemberCertificate,saved.peerCertificate.encode());}
             assertNotNull(member.endpoint());
             // 管理者の画面は「接続するを押してください」になるので、利用者が押した場合も含めて確かめる。
             // The administrator's screen asks to press Connect, so this also covers the case where the user presses it.
             admin.controller.connect();admin.drain();
 
             var adminEndpoint=admin.endpoint();var memberEndpoint=member.endpoint();
-            long adminRejectedBefore=adminEndpoint.rejectedPackets(),memberRejectedBefore=memberEndpoint.rejectedPackets();
-            boolean established=false;
-            for(int round=0;round<ROUNDS&&!established;round++){
-                // 壁の時計は止めたまま、単調時計だけを進めて、つなぎ直しと送り直しの機会を作る。
-                // Keep the wall clock fixed and advance only the monotonic clock to give reconnection and resends their chance.
-                if(round%ADVANCE_EVERY==0){admin.offset.addAndGet(ADVANCE_NANOS);member.offset.addAndGet(ADVANCE_NANOS);}
-                admin.tick();member.tick();Thread.sleep(5);
-                established=adminEndpoint.isEstablished(memberId)&&memberEndpoint.isEstablished(adminId);
-            }
-            if(!bothExpired){
+            if(bothExpired){
+                // 返事のあとに予定ができているが、5 秒たつまでは送らない。
+                // A plan exists after the reply, but nothing is sent until 5 seconds have passed.
+                assertNotNull(plan(admin));assertFalse(admin.logs.contains("LAN_REJOIN_ADMIN_START"));
+                assertFalse(adminEndpoint.isEstablished(memberId));
+                admin.offset.addAndGet(SessionManager.RETRY_NANOS);member.offset.addAndGet(SessionManager.RETRY_NANOS);
+                LanControllerHarness.until(()->adminEndpoint.isEstablished(memberId)&&memberEndpoint.isEstablished(adminId),admin,member);
+                assertTrue(admin.logs.contains("LAN_REJOIN_ADMIN_START"));
+            }else{
+                boolean established=false;
+                for(int round=0;round<ROUNDS&&!established;round++){
+                    // 壁の時計は止めたまま、単調時計だけを進めて、つなぎ直しと送り直しの機会を作る。
+                    // Keep the wall clock fixed and advance only the monotonic clock to give reconnection and resends their chance.
+                    if(round%ADVANCE_EVERY==0){admin.offset.addAndGet(ADVANCE_NANOS);member.offset.addAndGet(ADVANCE_NANOS);}
+                    admin.tick();member.tick();Thread.sleep(5);
+                    established=adminEndpoint.isEstablished(memberId)&&memberEndpoint.isEstablished(adminId);
+                }
                 assertTrue("メンバーだけが切れた場合は通信が戻る / communication returns when only the member expired",established);
-                return;
             }
-            // DTAK-26 の未決: 待ち時間を使い切っても、どちらの側でもセッションができない。
-            // DTAK-26 open item: even after the whole wait, neither side has a session.
-            assertFalse(adminEndpoint.isEstablished(memberId));assertFalse(memberEndpoint.isEstablished(adminId));
+            // セッションができたら予定は消える。口は作り直していない。
+            // Once a session exists the plan is gone. The endpoints were not recreated.
+            admin.tick();assertNull(plan(admin));
             assertSame(adminEndpoint,admin.endpoint());assertSame(memberEndpoint,member.endpoint());
-            // 受けて断った包みは増えていない（断られて止まったのではない）。
-            // No rejected packets were added (it did not stop because of a rejection).
-            assertEquals(adminRejectedBefore,adminEndpoint.rejectedPackets());
-            assertEquals(memberRejectedBefore,memberEndpoint.rejectedPackets());
-            // 保存は入り直しのあとのまま: 管理者はメンバーの古い枠を、メンバーは管理者の古い枠を持ち続ける。
-            // Storage stays as after the rejoin: the administrator keeps the old slot for the member and the member keeps the old slot for the administrator.
-            try(var saved=disks[0].load(LanControllerHarness.CLOCK)){assertArrayEquals(oldMemberCertificate,saved.peerCertificate.encode());}
-            try(var saved=disks[1].load(LanControllerHarness.CLOCK)){assertArrayEquals(oldAdminCertificate,saved.peerCertificate.encode());}
-            // 画面はどちらも動いたままで、メンバーは「握手中」のまま、入り直しの画面には戻らない（利用者に手がかりが出ない）。
-            // Both screens stay running; the member stays at "handshaking" and does not return to the rejoin screen (no hint reaches the user).
+            bothSavedNewCertificates(disks,admin,member);
             assertTrue(admin.ui.last.running);assertTrue(member.ui.last.running);assertFalse(member.ui.last.rejoin);
-            assertTrue(member.ui.last.text.contains("握手中"));
-            // メンバーが「接続する」を押しても、管理者の枠が期限切れなので握手は始まらない。
-            // Even when the member presses Connect, no handshake starts because the slot for the administrator has expired.
+        }
+    }
+
+    /**
+     * メンバーが新しい口を開けるのが遅れても、管理者は 5 秒ごとに送り直し、開いたあとの送り直しで通信が戻る。
+     * 入り直しの保存のあとで口を開けなかったメンバーが、あとで「接続する」を押す場合で確かめる。
+     * <p>
+     * Even when the member opens its new endpoint late, the administrator resends every 5 seconds and a resend after the
+     * opening restores communication. This uses a member that could not open its endpoint after saving the rejoin and later presses Connect.
+     */
+    @Test public void administratorResendsUntilMemberOpensLate()throws Exception {
+        var disks=bothExpiredPair();byte[][] id=ids(disks);byte[] adminId=id[0],memberId=id[1];
+        try(var admin=new LanControllerHarness(disks[0]);var member=new LanControllerHarness(disks[1])){
+            member.disk.afterStage=()->member.link.failOpens=1;
+            member.beginJoin(admin);
+            LanControllerHarness.until(()->!member.ui.last.busy&&admin.logs.contains("LAN_MEMBER_ISSUED"),admin,member);
+            // 入り直しは保存されたが、メンバーの口は開いていない。
+            // The rejoin was saved, but the member's endpoint is not open.
+            assertFalse(member.ui.last.running);assertNull(member.endpoint());
+            assertTrue(member.ui.last.text.contains("待ち受けを開けません。ポートを確かめてください"));
+            assertNotNull(plan(admin));
+            // 最初の 1 通目は、まだ誰も受けていない番地へ出て、失われる。
+            // The first message goes to an address nobody is listening on yet and is lost.
+            admin.offset.addAndGet(SessionManager.RETRY_NANOS);admin.tick();
+            assertTrue(admin.logs.contains("LAN_REJOIN_ADMIN_START"));
+            for(int i=0;i<5;i++){admin.tick();Thread.sleep(5);}
+            assertFalse(admin.endpoint().isEstablished(memberId));assertNotNull(plan(admin));
+            // メンバーが「接続する」を押して口を開く。管理者の枠が期限切れなので、メンバーからは始めない。
+            // The member presses Connect and opens its endpoint. Its slot for the administrator has expired, so the member does not start.
             member.controller.connect();member.drain();
-            for(int round=0;round<ROUNDS/ADVANCE_EVERY;round++){
-                admin.offset.addAndGet(ADVANCE_NANOS);member.offset.addAndGet(ADVANCE_NANOS);admin.tick();member.tick();Thread.sleep(5);
+            assertTrue(member.ui.last.running);assertNotNull(member.endpoint());
+            // 次の送り直しで通信が戻る。
+            // The next resend restores communication.
+            admin.offset.addAndGet(SessionManager.RETRY_NANOS);member.offset.addAndGet(SessionManager.RETRY_NANOS);
+            LanControllerHarness.until(()->admin.endpoint().isEstablished(memberId)&&member.endpoint().isEstablished(adminId),admin,member);
+            bothSavedNewCertificates(disks,admin,member);
+        }
+    }
+
+    /**
+     * 今の限界の記録: 管理者が最初の 1 通目より前に起動し直すと、予定はメモリにしかないので消え、通信は戻らない。
+     * 保存した枠は両方とも古いまま（救うには、消去して入り直す。04 §4.4）。
+     * <p>
+     * A record of the current limitation: when the administrator restarts before the first message, the plan lives only in
+     * memory and is lost, and communication does not come back. Both saved slots stay old (the rescue is to erase and join again; 04 §4.4).
+     */
+    @Test public void administratorRestartBeforeStartCannotRescue()throws Exception {
+        var disks=bothExpiredPair();byte[][] id=ids(disks);byte[] adminId=id[0],memberId=id[1];
+        byte[] oldMemberCertificate,oldAdminCertificate;
+        try(var a=disks[0].load(LanControllerHarness.CLOCK);var m=disks[1].load(LanControllerHarness.CLOCK)){
+            oldMemberCertificate=a.peerCertificate.encode();oldAdminCertificate=m.peerCertificate.encode();
+        }
+        try(var member=new LanControllerHarness(disks[1])){
+            try(var admin=new LanControllerHarness(disks[0])){
+                member.beginJoin(admin);
+                LanControllerHarness.until(()->!member.ui.last.busy&&member.ui.last.running,admin,member);
+                assertNotNull(plan(admin));assertFalse(admin.logs.contains("LAN_REJOIN_ADMIN_START"));
             }
-            assertFalse(adminEndpoint.isEstablished(memberId));assertFalse(memberEndpoint.isEstablished(adminId));
-            // メンバー自身の証明書はもう有効なので、2 度目の入り直しは「所属済みです」で断られ、保存も変わらない。
-            // The member's own certificate is now valid, so a second rejoin is refused with "所属済みです" and storage does not change.
-            byte[] afterRejoin=member.disk.state.value.clone();
-            member.controller.join(admin.rejoinInvitation(),member.controller.ticket());member.drain();
-            assertTrue(member.ui.last.text.contains("所属済みです"));
-            assertSame(memberEndpoint,member.endpoint());assertArrayEquals(afterRejoin,member.disk.state.value);
+            try(var admin=new LanControllerHarness(disks[0])){
+                // 起動し直した管理者は予定を持たず、メンバーの枠は期限切れのまま。
+                // The restarted administrator has no plan, and its slot for the member is still expired.
+                assertNull(plan(admin));
+                try(var saved=disks[0].load(LanControllerHarness.CLOCK)){assertArrayEquals(oldMemberCertificate,saved.peerCertificate.encode());}
+                admin.controller.connect();admin.drain();member.controller.connect();member.drain();
+                neverEstablished(admin,member,adminId,memberId);
+                assertFalse(admin.logs.contains("LAN_REJOIN_ADMIN_START"));
+                // メンバーは「握手中」のまま黙る（画面の手がかりは今は出ない）。
+                // The member stays silent at "handshaking" (no hint reaches the screen today).
+                assertTrue(member.ui.last.running);assertFalse(member.ui.last.rejoin);assertTrue(member.ui.last.text.contains("握手中"));
+                try(var saved=disks[0].load(LanControllerHarness.CLOCK)){assertArrayEquals(oldMemberCertificate,saved.peerCertificate.encode());}
+                try(var saved=disks[1].load(LanControllerHarness.CLOCK)){assertArrayEquals(oldAdminCertificate,saved.peerCertificate.encode());}
+            }
+        }
+    }
+
+    /**
+     * 今の限界の記録: 管理者が保存したメンバーの番地と、入り直しの求めの送り元の番地が違うと、核は
+     * 「宛先が前と違う」として 1 通目を出さず、通信は戻らない（返事の時点で番地を書き換えない）。
+     * <p>
+     * A record of the current limitation: when the member address the administrator saved differs from the source address
+     * of the rejoin request, the core refuses to send the first message as "a different destination than before", and
+     * communication does not come back (the address is not rewritten at reply time).
+     */
+    @Test public void changedMemberAddressIsNotStarted()throws Exception {
+        var disks=bothExpiredPair();byte[][] id=ids(disks);byte[] adminId=id[0],memberId=id[1];
+        try(var a=disks[0].load(LanControllerHarness.CLOCK)){
+            a.peerAddress=new InetSocketAddress(a.peerAddress.getAddress(),LanControllerHarness.freePort());disks[0].save(a);
+        }
+        try(var admin=new LanControllerHarness(disks[0]);var member=new LanControllerHarness(disks[1])){
+            member.beginJoin(admin);
+            LanControllerHarness.until(()->!member.ui.last.busy&&member.ui.last.running,admin,member);
+            assertNotNull(plan(admin));
+            admin.controller.connect();admin.drain();
+            neverEstablished(admin,member,adminId,memberId);
+            // 記録は「試みた」印で、核が送らなかった場合も出る。
+            // The log marks an attempt and appears even when the core did not send.
+            assertTrue(admin.logs.contains("LAN_REJOIN_ADMIN_START"));
+        }
+    }
+
+    /**
+     * 新しく入るメンバーには、管理者から始める予定を作らない（今までどおりメンバーから始める）。
+     * <p>
+     * No administrator start is planned for a newly joining member (the member starts as before).
+     */
+    @Test public void newMemberJoinDoesNotPlanAdministratorStart()throws Exception {
+        try(var admin=new LanControllerHarness();var member=new LanControllerHarness()){
+            admin.create();member.beginJoin(admin);
+            LanControllerHarness.until(()->member.ui.last.member&&admin.logs.contains("LAN_MEMBER_ISSUED"),admin,member);
+            assertNull(plan(admin));
         }
     }
 }
