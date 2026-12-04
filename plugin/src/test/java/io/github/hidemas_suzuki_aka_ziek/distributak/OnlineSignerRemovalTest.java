@@ -245,10 +245,10 @@ public class OnlineSignerRemovalTest {
         }
     }
     /**
-     * 決定 B（起動し直したとき。2026-12-05 の利用者の決定で、今の動きのまま。戻った端末が今どうなるかは {@code returningDeviceAfterRestartHasNoWayBackForNow}）: 捨てたあと、保存し直す前に ATAK を起動し直すと、口の期待と核の表が消え、保存の枠も空なので、
+     * 決定 B（起動し直したとき。2026-12-05 の利用者の決定で、今の動きのまま。戻った端末が今どうなるかは {@code returningDeviceAfterRestartIsRefusedButJoinsAgainAfterErase}）: 捨てたあと、保存し直す前に ATAK を起動し直すと、口の期待と核の表が消え、保存の枠も空なので、
      * 起動し直した側からは接続を始めず、相手が接続し直しても握手を受けない。保存の相手は戻らない。捨てた印は保存しないので、捨てた文も出ない。
      * <p>
-     * Decision B (after a restart; by the user's decision of 2026-12-05 the current behaviour stays; what happens to the returning device now is in {@code returningDeviceAfterRestartHasNoWayBackForNow}): if ATAK restarts after the drop and before the peer is saved again, the endpoint's expectation and the core table are gone
+     * Decision B (after a restart; by the user's decision of 2026-12-05 the current behaviour stays; what happens to the returning device now is in {@code returningDeviceAfterRestartIsRefusedButJoinsAgainAfterErase}): if ATAK restarts after the drop and before the peer is saved again, the endpoint's expectation and the core table are gone
      * and the saved slot is empty, so the restarted side neither starts a connection nor accepts the handshake when the peer reconnects. The saved peer does not come back.
      * The dropped mark is not saved, so the drop text is not shown either.
      */
@@ -270,40 +270,90 @@ public class OnlineSignerRemovalTest {
         }
     }
     /**
-     * 起動し直したあとの戻った端末（A。自分の証明書は有効）の今の動き（04 §4.5・§8.1 (c)）。ここでの A は N+2 を受けていない元の端末で、手元ではまだ管理者（N+2 を受けた形は {@code receivingSideDropsWithItsOwnRemovalAndRegistersAgainWhileRunning}）。A は保存済みのメンバーで、証明書の期限切れも新しい鍵の印も立たないので、
-     * 招待を読んでも、中身を見る前に「所属済みです」で断られ、保存も口も変わらない（同じ身元で入り直す道は無い）。
-     * また、外したあとの管理者（M）は、保存の枠が空でも招待を作れない（一覧の版が起点から進んだため、招待の起点の添えた署名の照合に落ち、固定文で止まる。この PR より前からの動き）。
-     * このため、今は製品の中で戻る道が無い（復旧の道は未決。04 §4.5）。
+     * 起動し直したあとの戻った端末（A。自分の証明書は有効）の今の動き（04 §4.5・§8.1 (c)）。ここでの A は N+2 を受けていない元の端末で、手元ではまだ管理者。
+     * 外したあとの管理者（M。戻しで新しい鍵を持つ管理者で、グループを作った端末ではない）は、保存の枠が空でも、ふつうの招待も入り直しの招待も作れる。
+     * A は保存済みのメンバーで、証明書の期限切れも新しい鍵の印も立たないので、M の本物の招待（どちらの形も）を読んでも、中身を見る前に「所属済みです」で断られ、保存も口も変わらない（同じ身元では戻れない）。
+     * A は「消去」してから M の新しい招待で、新しい身元で加入し直せる（作った端末でない管理者の招待での加入も、これで確かめる）。
      * <p>
-     * Current behaviour of the returning device (A, whose own certificate is valid) after a restart (04 §4.5, §8.1 (c)). Here A is the original device that has not received N+2 and is still an administrator locally (the shape that received N+2 is {@code receivingSideDropsWithItsOwnRemovalAndRegistersAgainWhileRunning}). A is a saved member and neither the certificate-expired nor the newer-key mark is set,
-     * so reading an invitation is refused with "所属済みです" before its contents are looked at, and neither the save nor the endpoint changes (there is no way to rejoin with the same identity).
-     * Also, the administrator after the removal (M) cannot make an invitation even with an empty saved slot (the list version has moved on from the anchor, so the check of the invitation anchor's attached signature fails and it stops with the fixed text; behaviour from before this PR).
-     * So, for now, there is no way back inside the product (the recovery path is open, 04 §4.5).
+     * Current behaviour of the returning device (A, whose own certificate is valid) after a restart (04 §4.5, §8.1 (c)). Here A is the original device that has not received N+2 and is still an administrator locally.
+     * The administrator after the removal (M, which holds a new key from the restore and is not the device that created the group) can make both an ordinary and a rejoin invitation even with an empty saved slot.
+     * A is a saved member and neither the certificate-expired nor the newer-key mark is set, so reading M's real invitation (either form) is refused with "所属済みです" before its contents are looked at, and neither the save nor the endpoint changes (it cannot come back with the same identity).
+     * After "erase", A can join again with a new identity through a new invitation from M (this also checks joining with an invitation from an administrator that is not the device that created the group).
      */
-    @Test public void returningDeviceAfterRestartHasNoWayBackForNow()throws Exception{
+    @Test public void returningDeviceAfterRestartIsRefusedButJoinsAgainAfterErase()throws Exception{
         try(var p=AdminRestoreStageOneTest.ready()){
             dropDuringOnlineStageTwo(p);
             p.m.controller.close();p.m.drain();
             try(var again=new LanControllerHarness(p.m.disk,CotPort.NONE,p.wall)){
                 AdminRemovalWindowTest.ticks(5,p.a,again);
                 assertNull(group(again).peerCertificate);assertTrue(group(p.a).isAdministrator());
-                var endpoint=p.a.endpoint();byte[] before=p.a.disk.state.value.clone();
-                assertFalse(p.a.ui.last.rejoin);
-                p.a.controller.join(p.a.unreachable(),p.a.controller.ticket());p.a.drain();
-                assertTrue(p.a.ui.last.text,p.a.ui.last.text.contains("所属済みです"));
-                assertSame(endpoint,p.a.endpoint());assertArrayEquals(before,p.a.disk.state.value);
-                // 管理者（M）は、ふつうの招待も入り直しの招待も作れない。
-                // The administrator (M) can make neither an ordinary nor a rejoin invitation.
-                assertTrue(group(again).isAdministrator());
-                for(boolean rejoin:new boolean[]{false,true}){
-                    again.ui.pixels=null;
-                    if(rejoin){again.controller.showRejoinInvitation(again.controller.ticket(),512);}else{again.controller.showInvitation(again.controller.ticket());}
-                    again.drain();
-                    assertNull(again.ui.pixels);
-                    assertTrue(again.ui.last.text,again.ui.last.text.contains("招待を止めました。形式の切り替えを確かめてください"));
+                returningDevice(again,p.a);
+            }
+        }
+    }
+    /**
+     * 上と同じ場面で、戻った端末（A）が N+2 以降を受けて管理者でなくなっている形。M の起動し直しのあとでは A と M の握手が通らないので、
+     * M の一覧の N+2 以降を A の状態へ試験で入れて保存し、A を起動し直す（試験で作る形）。動きは上と同じ。
+     * <p>
+     * The same scene where the returning device (A) has received N+2 and later and is no longer an administrator. After M's restart the handshake between A and M does not complete,
+     * so the test puts M's lists from N+2 on into A's state, saves it and restarts A (a shape made by the test). The behaviour is the same as above.
+     */
+    @Test public void returningNonAdministratorAfterRestartIsRefusedButJoinsAgainAfterErase()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            dropDuringOnlineStageTwo(p);
+            p.m.controller.close();p.m.drain();
+            try(var again=new LanControllerHarness(p.m.disk,CotPort.NONE,p.wall)){
+                AdminRemovalWindowTest.ticks(5,p.a,again);
+                var a=group(p.a);long from=a.state.administrators().version();
+                var lists=new java.util.TreeMap<Long,AdminRecords.Record>();
+                for(byte[] encoded:group(again).state.snapshot().records()){
+                    var r=AdminRecords.decode(encoded);
+                    if(r.kind()==AdminRecords.Kind.ADMINS&&r.version()>from){lists.put(r.version(),r);}
+                }
+                assertTrue(lists.containsKey(from+1));
+                for(var r:lists.values()){assertTrue(a.state.acceptAdministrators(r,missing->{}));}
+                // 保存の道（VersionSixStorage.install）と同じく、外れた管理者の鍵を消す。
+                // As the save path does (VersionSixStorage.install), wipe the removed administrator key.
+                assertFalse(a.state.administrators().hasEntry(Crypto.ed25519Public(a.administratorSecret)));
+                Crypto.wipe(a.administratorSecret);a.administratorSecret=new byte[0];
+                p.a.disk.save(a);
+                p.a.controller.close();p.a.drain();
+                try(var back=new LanControllerHarness(p.a.disk,CotPort.NONE,p.wall)){
+                    AdminRemovalWindowTest.ticks(5,back,again);
+                    assertFalse(group(back).isAdministrator());
+                    assertEquals(AdminRemovalWindowTest.version(again),AdminRemovalWindowTest.version(back));
+                    returningDevice(again,back);
                 }
             }
         }
+    }
+    /**
+     * 管理者（admin。作った端末でない管理者）の本物の招待で、戻った端末（back）が断られ、消去したあとの back が新しい身元で加入できることを確かめる。
+     * <p>
+     * Checks that the returning device (back) is refused with a real invitation of the administrator (admin, not the device that created the group), and that back can join with a new identity after erase.
+     */
+    static void returningDevice(LanControllerHarness admin,LanControllerHarness back)throws Exception{
+        assertTrue(admin.ui.last.text,group(admin).isAdministrator());
+        assertFalse(back.ui.last.rejoin);
+        var endpoint=back.endpoint();byte[] before=back.disk.state.value.clone();byte[] oldIdentity=group(back).certificate.field(0).clone();
+        for(boolean rejoin:new boolean[]{false,true}){
+            var value=rejoin?admin.rejoinInvitation():admin.invitation();
+            assertFalse(admin.ui.last.text,admin.ui.last.text.contains("招待を止めました"));
+            back.controller.join(value,back.controller.ticket());back.drain();
+            assertTrue(back.ui.last.text,back.ui.last.text.contains("所属済みです"));
+            assertSame(endpoint,back.endpoint());assertArrayEquals(before,back.disk.state.value);
+        }
+        // 戻った端末は、消去してから新しい招待で、新しい身元で加入し直せる。
+        // The returning device can join again with a new identity through a new invitation after erase.
+        back.controller.erase();back.drain();assertTrue(back.disk.erased);
+        // 製品の消去は停止の印（stop-marker.bin）と管理ファイルも消す（StoreFiles.deleteRecords）。試験の Disk の消去はこれらを残すので、空で作り直す。
+        // The product's erase also deletes the stop marker (stop-marker.bin) and the management files (StoreFiles.deleteRecords). The test Disk's erase keeps them, so they are recreated empty.
+        back.disk.enableSix();
+        long issued=AdminRemovalWindowTest.logs(admin,"LAN_MEMBER_ISSUED");
+        back.beginJoin(admin);
+        LanControllerHarness.until(()->back.ui.last.member&&AdminRemovalWindowTest.logs(admin,"LAN_MEMBER_ISSUED")>issued,admin,back);
+        assertArrayEquals(group(admin).groupId,group(back).groupId);
+        assertFalse(Crypto.equal(oldIdentity,group(back).certificate.field(0)));
     }
     static final String REPLACED="LAN_SIGNER_REMOVED_PEER_REPLACED";
     /**
