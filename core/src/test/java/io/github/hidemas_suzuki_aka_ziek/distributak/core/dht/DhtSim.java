@@ -38,7 +38,9 @@ final class DhtSim {
      * 1 台が持てる相手の総数。製品のプラグイン LanGroup.MAX_PEERS（128）の写し（ADR 0030 答え 192 (3)・(5)・193）。
      * 製品側を変えたらここも合わせる。揮発の枠は総数 − 1（保存した相手が 1 つ以上あるときの値）。
      */
-    static final int MAX_PEERS=128;
+    // DTAK-16 の調べ: dhtsim.maxPeers で「もし枠を変えたら」を試せる（既定は製品と同じ 128）。
+    // DTAK-16 investigation: dhtsim.maxPeers tries a what-if slot size (default 128, same as the product).
+    static final int MAX_PEERS=Integer.getInteger("dhtsim.maxPeers",128);
     static final int VOLATILE_SLOTS=MAX_PEERS-1;
     /** 1 端末に保存した相手として選ばれる数の上限。模擬の仮定（参加の偏りを抑える）。 */
     static final int STORED_CAP=8;
@@ -46,6 +48,29 @@ final class DhtSim {
     static final long START=1_000L*SEC,WALL0=1_700_000_000_000L;
     static final int PORT=50000;
     static final byte[] GROUP=new byte[32];
+    /**
+     * DTAK-16 の調べの計測（試験のコードだけ）。期限のモードの時間（既定 26）。
+     * <p>
+     * DTAK-16 investigation (test code only). Hours of the expiry mode (default 26).
+     */
+    static final int HOURS=Integer.getInteger("dhtsim.hours",26);
+    /**
+     * DTAK-16: 製品の 2 分ごとのセッションの作り直し（NoiseTransport.needsRehandshake と SessionManager.poll）を写すか。既定は写さない。
+     * <p>
+     * DTAK-16: whether to mirror the product's 2-minute session renewal (NoiseTransport.needsRehandshake and SessionManager.poll). Off by default.
+     */
+    static final boolean RENEW=Boolean.getBoolean("dhtsim.renew");
+    static final long RENEW_NANOS=120_000_000_000L,RENEW_GIVEUP_NANOS=90_000_000_000L;
+    /**
+     * DTAK-16: 作り直した番号を核がいつ知るか。既定（receive）は製品と同じで、その相手から DHT の線を次に受けたときだけ知る
+     * （LanDht.receive の sessionSeen。作り直しのあとの送りは古い番号のままで、UdpEndpoint.sendIfSession に断られる）。
+     * immediate は、作り直しのたびに両側の核へすぐ知らせる（製品の配線を直したときの見積もり）。
+     * <p>
+     * DTAK-16: when the core learns a renewed id. The default (receive) matches the product: only on the next DHT message from that peer
+     * (sessionSeen in LanDht.receive; sends after a renewal keep the old id and UdpEndpoint.sendIfSession refuses them).
+     * immediate tells both cores at once on every renewal (an estimate for a product whose wiring is fixed).
+     */
+    static final boolean RENEW_NOTIFY_IMMEDIATE="immediate".equals(System.getProperty("dhtsim.renewNotify","receive"));
     static{Arrays.fill(GROUP,(byte)0x5A);}
 
     record Config(int nodes,long seed,int noDhtPercent,int existingPerNode,int missingPerNode,int lossPermille,int duplicatePermille,
@@ -89,6 +114,8 @@ final class DhtSim {
 
     private static final class Sess {
         final byte[] sid;final boolean stored;final AuthenticatedPeer peer;
+        /** DTAK-16: 相手が始めた握手でできた枠か（計測だけ）。 / DTAK-16: slot made by a handshake the peer started (measurement only). */
+        boolean inbound;
         Sess(byte[] sid,boolean stored,DhtId id){this.sid=sid;this.stored=stored;this.peer=AuthenticatedPeer.fromVerifiedDhtResponse(new Contact(id));}
     }
 
@@ -97,6 +124,8 @@ final class DhtSim {
         DhtNode<DiscoveryRecord>.Lookup lookup;DiscoveryLookup verifier;long expectVersion;
         final Map<DhtId,Integer> depth=new HashMap<>();int foundDepth=Integer.MAX_VALUE,maxResponded;
         long startedAt;
+        /** DTAK-16: 探索を始めたときの、満杯に黙られた数と握手の数（計測だけ）。 / DTAK-16: full-silent hits and handshakes at lookup start (measurement only). */
+        long fullAt0,hsAt0;
         Track(Kind kind,DhtId key,DhtId expectedNode,long notBefore){this.kind=kind;this.key=key;this.expectedNode=expectedNode;this.notBefore=notBefore;}
     }
 
@@ -183,6 +212,13 @@ final class DhtSim {
             /** 相手ごとの、最後の握手の試みの記録（失敗の理由を試みごとに 1 つに分けて数える）。 */
             final Map<DhtId,AttRec> att=new HashMap<>();
             long sentMsgs,recvMsgs;
+            /** DTAK-16: 満杯の相手に黙られた数・握手を始めた数・手放した相手と時刻（計測だけ）。 / DTAK-16: full-silent hits, handshakes started, released peers and times (measurement only). */
+            long fullHits,hsStarts;
+            final Map<DhtId,Long> releasedAt=new HashMap<>();
+            /** DTAK-16: 相手ごとの、新しいセッションの数（核の探りの予算の目安。計測だけ）。 / DTAK-16: new sessions per peer (a proxy for the core probe budget; measurement only). */
+            final Map<DhtId,Integer> episodes=new HashMap<>();
+            /** DTAK-16: 核へ最後に知らせた相手ごとの番号（LanDht.seen の写し）。 / DTAK-16: last id told to the core per peer (mirror of LanDht.seen). */
+            final Map<DhtId,byte[]> seen=new HashMap<>();
 
             SimNode(int index,boolean dht) {
                 this.index=index;this.dht=dht;
@@ -224,13 +260,16 @@ final class DhtSim {
                 DhtId peer=new DhtId(peerId);
                 Sess s=sess.get(peer);
                 if(s==null||s.stored)return false;
-                sess.remove(peer);volatileOpen--;
+                sess.remove(peer);volatileOpen--;seen.remove(peer);
                 c("releases");
+                c(s.inbound?"rel.inbound":"rel.outbound");
+                releasedAt.put(peer,now);
                 SimNode other=byId.get(peer);
                 if(other!=null){
                     Sess o=other.sess.get(id);
                     if(o!=null&&Arrays.equals(o.sid,s.sid)){
                         c("releasedPeerKeepsSlot");
+                        if(!slotFree(other))c("rel.peerWasFull");
                         if(cfg.closeNotify()&&!o.stored)at(now+delay(),()->peerClosed(other,id,s.sid));
                     }
                 }
@@ -293,7 +332,7 @@ final class DhtSim {
                     t.verifier=store.newLookupVerifier();
                     if(t.kind==Kind.LIVE){SimNode p=byId.get(t.expectedNode);t.expectVersion=p==null?0:p.version;}
                     t.lookup=node.findValue(t.key,t.verifier,t.verifier);
-                    t.startedAt=now;
+                    t.startedAt=now;t.fullAt0=fullHits;t.hsAt0=hsStarts;
                     tracked.put(t.key,t);running.add(t);c("lookupsStarted");
                 }
             }
@@ -304,7 +343,7 @@ final class DhtSim {
             if(x.departed)return;
             Sess o=x.sess.get(from);
             if(o==null||o.stored||!Arrays.equals(o.sid,sid))return;
-            x.sess.remove(from);x.volatileOpen--;c("closedByNotice");
+            x.sess.remove(from);x.volatileOpen--;x.seen.remove(from);c("closedByNotice");
             if(x.dht)x.disp.volatilePeerForgotten(from.bytes());
             x.wakeAt(now+MS);
         }
@@ -332,7 +371,15 @@ final class DhtSim {
         void startHandshake(SimNode a,DhtCandidates.Attempt attempt) {
             SimNode b=byId.get(attempt.candidate().node());
             if(b==null)return;
-            c("handshakesStarted");
+            c("handshakesStarted");a.hsStarts++;
+            Long rel=a.releasedAt.remove(b.id);
+            if(rel!=null){
+                long dt=(now-rel)/SEC;
+                c("rehs.afterRelease");
+                c("rehs.dt."+(dt<30?"a_lt30s":dt<120?"b_lt2m":dt<600?"c_lt10m":dt<3600?"d_lt1h":"e_ge1h"));
+                Sess bs=b.sess.get(a.id);
+                c(bs!=null?"rehs.peerStillHolds":"rehs.peerForgot");
+            }
             AttRec prev=a.att.put(b.id,new AttRec(attempt));
             if(prev!=null)finishAttempt(prev);
             for(int k=0;k<3;k++)at(now+k*10*SEC+k*5*MS,()->handshakeTry(a,b,attempt));
@@ -362,10 +409,13 @@ final class DhtSim {
             if(!b.dht&&(existing==null||!existing.stored)){c("hsNoAnswerNoDht");flagAttempt(a,b,A_NODHT);return;}
             if(existing==null&&!slotFree(b)){
                 c("hsNoAnswerFull");flagAttempt(a,b,A_FULL);
+                a.fullHits++;
+                fullSnapshot(b);
                 return;
             }
             byte[] sid=newSid();
             install(b,a,sid,existing!=null&&existing.stored);
+            if(existing==null)b.sess.get(a.id).inbound=true;else b.sess.get(a.id).inbound=existing.inbound;
             b.bytesSent+=200;c("handshakeAnswered");flagAttempt(a,b,A_ANSWERED);
             if(lost()){c("handshakeAnswerLost");flagAttempt(a,b,A_ANSLOST);return;}
             at(now+delay(),()->handshakeComplete(a,b,sid));
@@ -378,19 +428,103 @@ final class DhtSim {
             if(cur.isEmpty())c("answerWithoutAttempt");
             if(ex==null&&!slotFree(a,b.id)){c("initiatorSlotLost");flagAttempt(a,b,A_SLOT);return;}
             install(a,b,sid,ex!=null&&ex.stored);
+            if(ex!=null)a.sess.get(b.id).inbound=ex.inbound;
             c("handshakeCompleted");flagAttempt(a,b,A_DONE);
+            if(RENEW&&!(ex!=null&&ex.stored)){final byte[] s0=sid;at(now+RENEW_NANOS,()->renew(a,b,s0));}
+        }
+
+        /**
+         * DTAK-16: 満杯で黙った受け手の枠の中身を数える（計測だけ）。古い枠＝相手の側では同じセッションが消えている枠。
+         * <p>
+         * DTAK-16: count what fills a full receiver's slots (measurement only). A stale slot is one whose peer no longer holds the same session.
+         */
+        void fullSnapshot(SimNode b) {
+            int stale=0,inb=0,toDeparted=0;
+            for(Map.Entry<DhtId,Sess> e:b.sess.entrySet()){
+                Sess s=e.getValue();if(s.stored)continue;
+                if(s.inbound)inb++;
+                SimNode o=byId.get(e.getKey());
+                if(o==null)continue;
+                if(o.departed){toDeparted++;continue;}
+                Sess back=o.sess.get(b.id);
+                if(back==null||!Arrays.equals(back.sid,s.sid))stale++;
+            }
+            c("full.events");c("full.staleSum",stale);c("full.inboundSum",inb);c("full.toDepartedSum",toDeparted);
+            if(stale>0)c("full.withStale");
+            if(inb>=VOLATILE_SLOTS-8)c("full.nearlyAllInbound");
+        }
+
+        /**
+         * DTAK-16: 製品の 2 分ごとの作り直しの写し（dhtsim.renew=true のときだけ）。両側が持てば新しい番号で作り直す。
+         * 片側だけが持つ（相手が手放した・去った）ときは、持つ側が相手へ握手を出す。相手が受けられれば枠がまたでき、受けられなければ 90 秒であきらめて枠を消す。
+         * <p>
+         * DTAK-16: mirror of the product's 2-minute renewal (only with dhtsim.renew=true). If both sides hold it, renew with a new id.
+         * If only one side holds it (the peer released or left), the holder handshakes to the peer. If the peer can accept, the slot is made again; if not, the holder gives up after 90 seconds and drops the slot.
+         */
+        void renew(SimNode a,SimNode b,byte[] sid) {
+            Sess sa=a.sess.get(b.id),sb=b.sess.get(a.id);
+            boolean ha=sa!=null&&Arrays.equals(sa.sid,sid)&&!a.departed,hb=sb!=null&&Arrays.equals(sb.sid,sid)&&!b.departed;
+            if(!ha&&!hb)return;
+            if(ha&&hb){
+                byte[] n=newSid();
+                boolean ia=sa.inbound,ib=sb.inbound;
+                install(a,b,n,false,RENEW_NOTIFY_IMMEDIATE);a.sess.get(b.id).inbound=ia;
+                install(b,a,n,false,RENEW_NOTIFY_IMMEDIATE);b.sess.get(a.id).inbound=ib;
+                c("renew.ok");
+                at(now+RENEW_NANOS,()->renew(a,b,n));
+                return;
+            }
+            SimNode h=ha?a:b,o=ha?b:a;
+            Sess hs=ha?sa:sb;
+            Sess os=o.sess.get(h.id);
+            if(!o.departed&&o.dht&&(os!=null||slotFree(o))){
+                byte[] n=newSid();
+                boolean hi=hs.inbound;
+                install(o,h,n,os!=null&&os.stored,RENEW_NOTIFY_IMMEDIATE);if(os==null)o.sess.get(h.id).inbound=true;
+                install(h,o,n,false,RENEW_NOTIFY_IMMEDIATE);h.sess.get(o.id).inbound=hi;
+                c("renew.reestablished");
+                at(now+RENEW_NANOS,()->renew(h,o,n));
+                return;
+            }
+            c(o.departed?"renew.peerDeparted":"renew.peerFull");
+            at(now+RENEW_GIVEUP_NANOS,()->{
+                Sess cur=h.sess.get(o.id);
+                if(h.departed||cur==null||cur.stored||!Arrays.equals(cur.sid,sid))return;
+                h.sess.remove(o.id);h.volatileOpen--;h.seen.remove(o.id);c("renew.staleDropped");
+                if(h.dht)h.disp.volatilePeerForgotten(o.id.bytes());
+                h.wakeAt(now+MS);
+            });
         }
 
         /** x の表に y のセッションを入れる（sid が新しい握手の値）。DHT を持つ側には核へ知らせる。 */
-        void install(SimNode x,SimNode y,byte[] sid,boolean stored) {
+        void install(SimNode x,SimNode y,byte[] sid,boolean stored) {install(x,y,sid,stored,true);}
+
+        /**
+         * x の表に y のセッションを入れる。notify が false なら核へは知らせず、次に y から DHT の線を受けたときに知らせる（DTAK-16）。
+         * <p>
+         * Put y's session into x's table. If notify is false, the core is not told now but on the next DHT message from y (DTAK-16).
+         */
+        void install(SimNode x,SimNode y,byte[] sid,boolean stored,boolean notify) {
             Sess fresh=new Sess(sid,stored,y.id);
             Sess old=x.sess.put(y.id,fresh);
+            if(x.dht&&!stored)x.episodes.merge(y.id,1,Integer::sum);
             if(old==null&&!stored)x.volatileOpen++;
             else if(old!=null&&!old.stored&&stored)x.volatileOpen--;
             max("peakVolatile",x.volatileOpen);max("peakStored",x.storedCount);max("peakTotalPeers",x.sess.size());
             if(!x.joinedFlag){x.joinedFlag=true;joined++;}
-            if(x.dht)x.disp.sessionStarted(y.id.bytes(),sid);
+            if(notify)sessionSeen(x,y.id,sid);
             x.wakeAt(now+MS);
+        }
+
+        /**
+         * DTAK-16: LanDht.sessionSeen の写し。前に知らせた番号と違うときだけ核へ知らせる。
+         * <p>
+         * DTAK-16: mirror of LanDht.sessionSeen. Tell the core only when the id differs from the one told before.
+         */
+        void sessionSeen(SimNode x,DhtId peer,byte[] sid) {
+            if(!x.dht||Arrays.equals(x.seen.get(peer),sid))return;
+            x.seen.put(peer,sid);
+            x.disp.sessionStarted(peer.bytes(),sid);
         }
 
         // ---- 配送 ----
@@ -445,6 +579,9 @@ final class DhtSim {
             if(!to.dht){c("pktSwallowedNoDht");return;}
             c("packetsDelivered");
             if(!to.tracked.isEmpty())trace(to,from,wire);
+            // DTAK-16: 製品の LanDht.receive と同じく、DHT の線を受けたときに今の番号を核へ知らせる。
+            // DTAK-16: as in the product's LanDht.receive, tell the core the current id when a DHT message arrives.
+            sessionSeen(to,from.id,sid);
             to.disp.receive(from.id.bytes(),sid,wire);
             to.wakeAt(now+MS);
         }
@@ -524,8 +661,8 @@ final class DhtSim {
             if(l0!=0)return;
             tPub=now;
             if(cfg.expiry()){
-                l0=tPub+26*3600*SEC+15*60*SEC;
-                for(SimNode n:all)if(n.dht)for(int k=1;k<=26;k++){
+                l0=tPub+HOURS*3600L*SEC+15*60*SEC;
+                for(SimNode n:all)if(n.dht)for(int k=1;k<=HOURS;k++){
                     final SimNode node=n;
                     at(tPub+k*3600*SEC+(long)(rng.nextDouble()*600*SEC),()->reissue(node));
                 }
@@ -557,6 +694,7 @@ final class DhtSim {
 
         void startLookupPhase() {
             lookupPhaseStarted=true;
+            slotSnapshot("snapL0");
             if(!cfg.expiry()){
                 if(cfg.evilPercent()>0){
                     for(SimNode n:all)if(n.dht&&n.evil==0&&n.index>0){revokedNode=n;break;}
@@ -613,6 +751,7 @@ final class DhtSim {
         // ---- 探索の結果 ----
         void finalizeTrack(SimNode n,Track t) {
             DhtNode.Result<DiscoveryRecord> r=t.lookup.result();
+            trackMetrics(n,t,r);
             tracksDone++;c("lookupsDone");
             if(r.queried()>DhtLimits.MAX_QUERIES)result.queryOverruns++;
             switch(r.stop()) {
@@ -661,6 +800,51 @@ final class DhtSim {
             if(tracksDone==tracksTotal&&lookupPhaseStarted)finished=true;
         }
 
+        /**
+         * DTAK-16: 探索の結果ごとに、その間に満杯の相手に黙られた数と握手の数を足す（計測だけ。同じ端末で 2 本まで並ぶので目安）。
+         * <p>
+         * DTAK-16: per lookup outcome, add full-silent hits and handshakes during it (measurement only; up to 2 run in parallel on one node, so approximate).
+         */
+        void trackMetrics(SimNode n,Track t,DhtNode.Result<DiscoveryRecord> r) {
+            if(t.kind!=Kind.LIVE&&t.kind!=Kind.EXISTING)return;
+            Optional<DiscoveryRecord> v=r.value();
+            boolean ok=v.isPresent()&&v.get().key().equals(t.key)&&(t.expectedNode==null||v.get().nodeId().equals(t.expectedNode));
+            String cat;
+            if(!v.isPresent())cat="notFound";
+            else if(!ok)cat="bad";
+            else if(t.kind==Kind.LIVE&&v.get().version()<t.expectVersion)cat="stale";
+            else cat="ok";
+            c("trk."+cat+".n");c("trk."+cat+".fullHits",n.fullHits-t.fullAt0);c("trk."+cat+".hs",n.hsStarts-t.hsAt0);
+            c("trk."+cat+".queried",r.queried());c("trk."+cat+".responded",r.responded());
+            c("trk."+cat+".stop."+r.stop());
+            if(t.kind==Kind.LIVE&&!v.isPresent()){SimNode p=byId.get(t.expectedNode);if(p!=null&&p.departed)c("trk.notFound.publisherDeparted");}
+        }
+
+        /**
+         * DTAK-16: 枠の中身を数える（計測だけ）。
+         * <p>
+         * DTAK-16: count what fills the slots (measurement only).
+         */
+        void slotSnapshot(String tag) {
+            long full=0,vol=0,inb=0,stale=0,dep=0,nodes=0;
+            for(SimNode x:all){
+                if(!x.dht||x.departed)continue;
+                nodes++;
+                if(!slotFree(x))full++;
+                for(Map.Entry<DhtId,Sess> e:x.sess.entrySet()){
+                    Sess s=e.getValue();if(s.stored)continue;
+                    vol++;if(s.inbound)inb++;
+                    SimNode o=byId.get(e.getKey());
+                    if(o==null)continue;
+                    if(o.departed){dep++;continue;}
+                    Sess back=o.sess.get(x.id);
+                    if(back==null||!Arrays.equals(back.sid,s.sid))stale++;
+                }
+            }
+            counts.put(tag+".nodes",nodes);counts.put(tag+".full",full);counts.put(tag+".volatile",vol);
+            counts.put(tag+".inbound",inb);counts.put(tag+".stale",stale);counts.put(tag+".toDeparted",dep);
+        }
+
         /** DHT 対応の端末ごとの、送った・受けたメッセージ数の平均と p95（統計だけ）。 */
         void finishMessages() {
             List<Long> snt=new ArrayList<>(),rcv=new ArrayList<>();
@@ -695,6 +879,16 @@ final class DhtSim {
 
         void finish() {
             result.nodesJoined=joined;result.eventLimitHit=limitHit;
+            slotSnapshot("snapEnd");
+            long distinctMax=0,distinctSum=0,nodesOver1024=0,pairsOver12=0,dn=0;
+            for(SimNode x:all){
+                if(!x.dht)continue;
+                dn++;long d=x.episodes.size();distinctSum+=d;distinctMax=Math.max(distinctMax,d);
+                if(d>1024)nodesOver1024++;
+                for(int v:x.episodes.values())if(v>12)pairsOver12++;
+            }
+            if(dn>0){counts.put("ep.distinctMean",distinctSum/dn);counts.put("ep.distinctMax",distinctMax);}
+            counts.put("ep.nodesOver1024",nodesOver1024);counts.put("ep.pairsOver12",pairsOver12);
             result.counts.put("events",events);
             result.counts.put("virtualSeconds",(now-START)/SEC);
             long total=0;int sum=0;for(int h:depthHist)sum+=h;

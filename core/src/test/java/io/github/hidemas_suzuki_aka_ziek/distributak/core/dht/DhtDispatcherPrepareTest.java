@@ -169,6 +169,49 @@ class DhtDispatcherPrepareTest {
         assertEquals(DhtTransport.Readiness.BUSY,a.dispatcher.prepare(new Contact(DhtIdTest.id(6))));
         assertTrue(a.released.isEmpty());
     }
+    // DTAK-16: セッションの作り直し（2 分ごと。同じ相手で番号だけ新しい）のあとも、自分が始めた相手は手放せる。
+    // DTAK-16: a peer we started stays releasable after its session is renewed (every 2 minutes; same peer, only a new id).
+    @Test void aPeerWeStartedIsStillReleasableAfterItsSessionIsRenewed() {
+        var net=new Net();var a=base(net);var c3=connected(net,a,3);
+        net.advance(2*60*SECOND);
+        a.dispatcher.sessionStarted(c3.id.bytes(),OTHER_SESSION);
+        assertTrue(a.dispatcher.peers().isYes(c3.id));
+        a.slotFree=false;net.rig(DhtIdTest.id(6));offer(a,6);
+        assertEquals(DhtTransport.Readiness.CONNECTING,a.dispatcher.prepare(new Contact(DhtIdTest.id(6))));
+        assertEquals(List.of(c3.id),a.released);
+    }
+    // DTAK-16: 作り直しで 30 秒の猶予は延ばさない（作り直しは使った印ではない）。
+    // DTAK-16: a renewal does not extend the 30-second grace (a renewal is not a sign of use).
+    @Test void aRenewalDoesNotRestartTheThirtySecondGrace() {
+        var net=new Net();var a=base(net);var c3=connected(net,a,3);
+        net.advance(GRACE);
+        a.dispatcher.sessionStarted(c3.id.bytes(),OTHER_SESSION);
+        a.slotFree=false;net.rig(DhtIdTest.id(6));offer(a,6);
+        assertEquals(DhtTransport.Readiness.CONNECTING,a.dispatcher.prepare(new Contact(DhtIdTest.id(6))));
+        assertEquals(List.of(c3.id),a.released);
+    }
+    // DTAK-16: 自分の試みがセッションなしで終わったあと、相手からつないできた相手は、今までどおり手放さない。
+    // DTAK-16: a peer that connected from its side after our attempt ended without a session is still never released.
+    @Test void aPeerThatConnectedAfterOurAttemptEndedWithoutASessionIsNotReleased() {
+        var net=new Net();var a=base(net);var c3=net.rig(DhtIdTest.id(3));offer(a,3);
+        assertEquals(DhtTransport.Readiness.CONNECTING,a.dispatcher.prepare(c3.contact()));
+        a.node.candidates().release(a.node.candidates().attemptFor(c3.id).get());
+        handshake(net,a,c3);a.dispatcher.poll();
+        assertTrue(a.dispatcher.peers().isYes(c3.id));
+        a.slotFree=false;net.rig(DhtIdTest.id(6));offer(a,6);net.advance(GRACE);
+        assertEquals(DhtTransport.Readiness.BUSY,a.dispatcher.prepare(new Contact(DhtIdTest.id(6))));
+        assertTrue(a.released.isEmpty());
+    }
+    // DTAK-16: 一度消えた（忘れた）相手が相手からつなぎ直してきたら、新しい番号でも手放さない。
+    // DTAK-16: a forgotten peer that reconnects from its side is never released, even with a new id.
+    @Test void aForgottenPeerThatReconnectsWithANewSessionIsNotReleased() {
+        var net=new Net();var a=base(net);var c3=connected(net,a,3);
+        a.dispatcher.volatilePeerForgotten(c3.id.bytes());
+        a.dispatcher.sessionStarted(c3.id.bytes(),OTHER_SESSION);c3.dispatcher.sessionStarted(a.id.bytes(),OTHER_SESSION);net.pump();
+        a.slotFree=false;net.rig(DhtIdTest.id(6));offer(a,6);net.advance(GRACE);
+        assertEquals(DhtTransport.Readiness.BUSY,a.dispatcher.prepare(new Contact(DhtIdTest.id(6))));
+        assertTrue(a.released.isEmpty());
+    }
     @Test void aReleasedPeerCanBeStartedAgainOnlyThroughItsCandidate() {
         var net=new Net();var a=base(net);var c3=connected(net,a,3);
         a.slotFree=false;net.rig(DhtIdTest.id(6));offer(a,6);net.advance(GRACE);
