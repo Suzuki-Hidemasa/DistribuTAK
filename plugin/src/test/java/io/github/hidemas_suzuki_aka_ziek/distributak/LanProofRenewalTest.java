@@ -89,11 +89,22 @@ public class LanProofRenewalTest {
                     &&!((SessionManager)LanControllerHarness.field(member.endpoint(),"sessions")).isHandshaking(administrator)
                     &&java.util.Arrays.equals(admin.endpoint().sessionId(memberId),member.endpoint().sessionId(administrator)),admin,member);
             byte[] session=member.endpoint().sessionId(administrator);long saved=LanBehaviourWiringTest.group(member).saveSeq;
+            long rejected=member.logs.stream().filter("LAN_RENEWAL_REJECTED"::equals).count();
             wall.now.addAndGet(1000);member.offset.addAndGet(5_000_000_000L);
             var method=LanController.class.getDeclaredMethod("receiveProofRenewal",byte[].class,byte[].class,byte[].class);method.setAccessible(true);
             method.invoke(member.controller,administrator,session,tap.delivery.encode());
-            assertTrue(((SessionManager)LanControllerHarness.field(member.endpoint(),"sessions")).isHandshaking(administrator));
+            // 握手は受信のスレッドで進み、2 通で終わる。負荷が高いと、ここで見る前に新しいセッションが確立していることがある。
+            // そのため、握手中か、セッションがもう替わったかのどちらかを確かめる（先に握手中を見るので、間で終わっても漏れない）。
+            // The handshake runs on the receive threads and ends after two messages. Under heavy load the new session may already be established before this check.
+            // So check that it is either handshaking or the session has already changed (handshaking is read first, so finishing in between is not missed).
+            var sessions=(SessionManager)LanControllerHarness.field(member.endpoint(),"sessions");
+            assertTrue(sessions.isHandshaking(administrator)||!java.util.Arrays.equals(session,member.endpoint().sessionId(administrator)));
             until(()->!java.util.Arrays.equals(session,member.endpoint().sessionId(administrator)),admin,member);
+            // 新しいセッションはメンバーの FIRST で始まり、配送は拒まれていない。
+            // The new session was started by the member's FIRST, and the delivery was not rejected.
+            assertTrue(RenewalFirstProgressTest.initiator(member.endpoint(),administrator));
+            assertFalse(RenewalFirstProgressTest.initiator(admin.endpoint(),memberId));
+            assertEquals(rejected,member.logs.stream().filter("LAN_RENEWAL_REJECTED"::equals).count());
             assertEquals(1,LanBehaviourWiringTest.group(member).renewalCount);assertEquals(saved,LanBehaviourWiringTest.group(member).saveSeq);
         }
     }
