@@ -26,7 +26,7 @@ import java.util.Set;
  * 結果は件数と統計だけにする。端末の番号・鍵・記録の鍵・座標は結果にも失敗の文にも出さない（ADR 0030 答え 166(5)）。
  *
  * 模擬の約束（利用者の決定。ADR 0030 答え 181〜188。ここでは根拠の番号だけを残す）:
- * ・参加時に知っている 1〜3 台は「保存した相手」。両側が覚え、手放さない。揮発の枠は 127（総数 128 − 1。答え 184 の 6・190 の 1）。
+ * ・参加時に知っている 1〜3 台は「保存した相手」。両側が覚え、手放さない。揮発の枠は 255（総数 256 − 1。答え 184 の 6・190 の 1。DTAK-16 で 127 から上げた）。
  * ・満杯の端末は握手を受けても誰も追い出さず、返事もしない（答え 186 の 5）。始めた側は核の既定どおり 90 秒で失敗。
  * ・手放すのは手放した側だけが閉じる。閉じた知らせは送らない。相手は枠を持ったまま（核の仕組みが閉じるまで）。
  * ・r19 相当（DHT を持たない端末）は保存した相手の握手にだけ答え、DHT の線は黙って捨てる（答え 158 の 4）。
@@ -35,12 +35,15 @@ final class DhtSim {
     private DhtSim(){}
 
     /**
-     * 1 台が持てる相手の総数。製品のプラグイン LanGroup.MAX_PEERS（128）の写し（ADR 0030 答え 192 (3)・(5)・193）。
+     * 1 台が持てる相手の総数。製品のプラグイン LanGroup.MAX_PEERS（256。DTAK-16 で 128 から上げた）の写し（ADR 0030 答え 192 (3)・(5)・193）。
      * 製品側を変えたらここも合わせる。揮発の枠は総数 − 1（保存した相手が 1 つ以上あるときの値）。
+     * <p>
+     * Total peers one device can hold. Mirror of the plugin's LanGroup.MAX_PEERS (256; raised from 128 in DTAK-16) (ADR 0030 answers 192 (3), (5), 193).
+     * Change this together with the product. Volatile slots are the total minus 1 (the value when at least one stored peer exists).
      */
-    // DTAK-16 の調べ: dhtsim.maxPeers で「もし枠を変えたら」を試せる（既定は製品と同じ 128）。
-    // DTAK-16 investigation: dhtsim.maxPeers tries a what-if slot size (default 128, same as the product).
-    static final int MAX_PEERS=Integer.getInteger("dhtsim.maxPeers",128);
+    // DTAK-16 の調べ: dhtsim.maxPeers で「もし枠を変えたら」を試せる（既定は製品と同じ 256）。
+    // DTAK-16 investigation: dhtsim.maxPeers tries a what-if slot size (default 256, same as the product).
+    static final int MAX_PEERS=Integer.getInteger("dhtsim.maxPeers",256);
     static final int VOLATILE_SLOTS=MAX_PEERS-1;
     /** 1 端末に保存した相手として選ばれる数の上限。模擬の仮定（参加の偏りを抑える）。 */
     static final int STORED_CAP=8;
@@ -62,15 +65,17 @@ final class DhtSim {
     static final boolean RENEW=Boolean.getBoolean("dhtsim.renew");
     static final long RENEW_NANOS=120_000_000_000L,RENEW_GIVEUP_NANOS=90_000_000_000L;
     /**
-     * DTAK-16: 作り直した番号を核がいつ知るか。既定（receive）は製品と同じで、その相手から DHT の線を次に受けたときだけ知る
+     * DTAK-16: 作り直した番号を核がいつ知るか。既定（immediate）は直したあとの製品の写しで、作り直しのたびに両側の核へすぐ知らせる
+     * （LanDht.followRenewals。製品は 1 秒ごとの step で知らせるので、最大 1 秒の遅れがあるが、模擬は写していない）。
+     * receive は直す前の製品の写しで、その相手から DHT の線を次に受けたときだけ知る
      * （LanDht.receive の sessionSeen。作り直しのあとの送りは古い番号のままで、UdpEndpoint.sendIfSession に断られる）。
-     * immediate は、作り直しのたびに両側の核へすぐ知らせる（製品の配線を直したときの見積もり）。
      * <p>
-     * DTAK-16: when the core learns a renewed id. The default (receive) matches the product: only on the next DHT message from that peer
+     * DTAK-16: when the core learns a renewed id. The default (immediate) mirrors the fixed product: both cores are told at once on every renewal
+     * (LanDht.followRenewals; the product tells it in the step every second, so up to 1 second late, which the simulation does not model).
+     * receive mirrors the product before the fix: only on the next DHT message from that peer
      * (sessionSeen in LanDht.receive; sends after a renewal keep the old id and UdpEndpoint.sendIfSession refuses them).
-     * immediate tells both cores at once on every renewal (an estimate for a product whose wiring is fixed).
      */
-    static final boolean RENEW_NOTIFY_IMMEDIATE="immediate".equals(System.getProperty("dhtsim.renewNotify","receive"));
+    static final boolean RENEW_NOTIFY_IMMEDIATE="immediate".equals(System.getProperty("dhtsim.renewNotify","immediate"));
     static{Arrays.fill(GROUP,(byte)0x5A);}
 
     record Config(int nodes,long seed,int noDhtPercent,int existingPerNode,int missingPerNode,int lossPermille,int duplicatePermille,

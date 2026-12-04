@@ -31,13 +31,25 @@ public class LanDhtWiringTest {
         /** 対になった相手（本物の握手で作ったもの）。無ければ相手はいない。 */
         AuthenticatedPeer peer;
         byte[] session;
+        /**
+         * 本物の口（UdpEndpoint.sendIfSession・EndpointWire.authenticated）と同じく、今のセッションと番号が違えば断るか（DTAK-16）。
+         * <p>
+         * Whether to refuse an id that differs from the current session, like the real wire (UdpEndpoint.sendIfSession, EndpointWire.authenticated) (DTAK-16).
+         */
+        boolean strict;
         final List<byte[]> sent=new ArrayList<>();
         @Override public byte[] sessionId(byte[] id){return peer!=null&&java.util.Arrays.equals(id,peer.id().bytes())?session:null;}
         @Override public AuthenticatedPeer authenticated(byte[] id,byte[] sessionId){
+            if(strict&&!java.util.Arrays.equals(sessionId,session)) {
+                return null;
+            }
             return peer!=null&&java.util.Arrays.equals(id,peer.id().bytes())?peer:null;
         }
         @Override public boolean send(byte[] id,byte[] sessionId,byte[] plain){
             if(peer==null) {
+                return false;
+            }
+            if(strict&&!java.util.Arrays.equals(sessionId,session)) {
                 return false;
             }
             sent.add(plain.clone());
@@ -414,6 +426,144 @@ public class LanDhtWiringTest {
         rig.stored=peer.id().bytes();
         assertTrue(rig.deliver(DhtWire.ping(rig.group,new byte[16])));
         assertEquals(0,rig.dht.volatileCount());
+    }
+
+    // ---- 揮発の相手のセッションの作り直し（DTAK-16）----
+    /**
+     * 保存していない相手と DHT を交わし、「あり」にする。偽の口は本物と同じく、今の番号と違う送りを断る。
+     * <p>
+     * Exchange DHT with a peer that is not stored and make it YES. The fake wire refuses a send whose id differs from the current one, like the real wire.
+     */
+    private static Rig volatileYesRig(AuthenticatedPeer peer) {
+        Rig rig=new Rig(LanDht.JITTER_MILLIS);
+        rig.wire.strict=true;
+        rig.wire.peer=peer;
+        rig.wire.session=new byte[16];
+        java.util.Arrays.fill(rig.wire.session,(byte)9);
+        assertTrue(rig.deliver(DhtWire.ping(rig.group,new byte[16])));
+        rig.step(1);
+        answerProbes(rig);
+        assertEquals("揮発の相手として数える",1,rig.dht.volatileCount());
+        assertTrue("「あり」になっている",rig.dht.dispatcherForTest().peers().isYes(peer.id()));
+        return rig;
+    }
+
+    @Test public void renewedSessionOfVolatilePeerReachesTheCoreWithoutTraffic() throws Exception {
+        AuthenticatedPeer peer=realPeer();
+        Rig rig=volatileYesRig(peer);
+        // 2 分の作り直し（needsRehandshake）で番号が変わる。相手からは DHT の線がまだ来ない
+        // The 2-minute renewal (needsRehandshake) changes the id. No DHT message has come from the peer yet
+        byte[] renewed=new byte[16];
+        java.util.Arrays.fill(renewed,(byte)10);
+        rig.wire.session=renewed;
+        rig.step(125);
+        assertArrayEquals("核は 1 歩のうちに新しい番号を知る",renewed,rig.dht.dispatcherForTest().peers().sessionOf(peer.id()));
+        assertEquals("作り直しは揮発の数を変えない",1,rig.dht.volatileCount());
+        // 問い合わせは新しい番号で送れる（古い番号のままなら偽の口が断る）
+        // A request can be sent with the new id (the fake wire refuses it if the old id is kept)
+        int before=rig.wire.sent.size();
+        assertTrue("新しい番号で送れる",rig.dht.dispatcherForTest().findValueFrom(peer.contact(),rig.signed(42).key(),found->{}));
+        assertEquals(before+1,rig.wire.sent.size());
+        DhtWire.Message ask=rig.lastSent();
+        assertEquals(DhtWire.Op.FIND_VALUE,ask.op());
+        // 応答も通る（「あり」のまま、待ちが片付く）
+        // The reply also goes through (still YES, and the pending request is settled)
+        DiscoveryRecord record=rig.signed(42);
+        assertTrue(rig.deliver(DhtWire.value(rig.group,ask.requestId(),record.key(),record.encode())));
+        assertTrue(rig.dht.dispatcherForTest().peers().isYes(peer.id()));
+        // もう一度作り直しても続く
+        // It keeps working after another renewal
+        byte[] again=new byte[16];
+        java.util.Arrays.fill(again,(byte)11);
+        rig.wire.session=again;
+        rig.step(250);
+        assertArrayEquals(again,rig.dht.dispatcherForTest().peers().sessionOf(peer.id()));
+        assertTrue(rig.dht.dispatcherForTest().findValueFrom(peer.contact(),rig.signed(42).key(),found->{}));
+    }
+
+    @Test public void lateDhtPacketOnTheOldSessionDoesNotTurnTheCoreBack() throws Exception {
+        AuthenticatedPeer peer=realPeer();
+        Rig rig=volatileYesRig(peer);
+        byte[] old=rig.wire.session.clone();
+        byte[] renewed=new byte[16];
+        java.util.Arrays.fill(renewed,(byte)10);
+        rig.wire.session=renewed;
+        rig.step(125);
+        // 作り直しの前に列に入っていた古い番号の線が、あとから届く
+        // A message on the old id, queued before the renewal, arrives later
+        assertTrue(rig.dht.receive(peer.id().bytes(),old,DhtWire.ping(rig.group,new byte[16])));
+        assertArrayEquals("核の番号は今の番号のまま",renewed,rig.dht.dispatcherForTest().peers().sessionOf(peer.id()));
+    }
+
+    /**
+     * 1 秒ずつ時計を進めて両方を回し、条件が成り立つまで待つ（最大 30 秒ぶん）。
+     * <p>
+     * Advance both clocks one second at a time and tick both until the condition holds (up to 30 seconds).
+     */
+    private static void untilStepping(String what,LanControllerHarness.Check check,LanControllerHarness a,LanControllerHarness m) throws Exception {
+        for(int i=0;i<30;i++) {
+            if(check.ok()) {
+                return;
+            }
+            a.offset.addAndGet(S);
+            m.offset.addAndGet(S);
+            a.tick();
+            m.tick();
+            Thread.sleep(10);
+        }
+        assertTrue(what,check.ok());
+    }
+
+    /**
+     * 核の覚えた番号が、端点の今の番号と同じか。
+     * <p>
+     * Whether the id held by the core equals the endpoint's current id.
+     */
+    private static boolean coreFollows(LanControllerHarness h,byte[] peerId) throws Exception {
+        byte[] current=h.endpoint().sessionId(peerId);
+        return current!=null&&java.util.Arrays.equals(current,dhtOf(h).dispatcherForTest().peers().sessionOf(new DhtId(peerId)));
+    }
+
+    /**
+     * 本物の端点と SessionManager で: 両側とも相手を保存した相手として扱わない（揮発）とき、作り直しのあとも両側の核が新しい番号を知り、
+     * DHT の問い合わせ（ボタンの STORE → FIND_VALUE）が両方向で通る。直す前は両側の核が古い番号のまま止まる。
+     * <p>
+     * With the real endpoint and SessionManager: when neither side treats the other as stored (volatile), both cores learn the id after a renewal
+     * and DHT requests (the button's STORE then FIND_VALUE) succeed in both directions. Before the fix both cores stay on the old id and stall.
+     */
+    @Test public void realRenewalKeepsDhtBetweenVolatilePeersOnBothSides() throws Exception {
+        try(var admin=new LanControllerHarness();var member=new LanControllerHarness()) {
+            connected(admin,member);
+            settle(admin,member);
+            byte[] adminId=LanBehaviourWiringTest.group(admin).id();
+            byte[] memberId=LanBehaviourWiringTest.group(member).id();
+            // 2 台のハーネスでは互いに保存した相手なので、両側の DHT から相手を保存していない相手（揮発）に見せる。
+            // In the two-harness setup each side stores the other, so make the peer look unstored (volatile) to both DHTs.
+            for(var h:List.of(admin,member)) {
+                ((LanDht.Config)LanControllerHarness.field(dhtOf(h),"cfg")).storedPeer=()->null;
+            }
+            DhtId a=new DhtId(adminId);
+            DhtId m=new DhtId(memberId);
+            untilStepping("作り直しの前に両側の核が今の番号で「あり」",()->dhtOf(admin).dispatcherForTest().peers().isYes(m)
+                    &&dhtOf(member).dispatcherForTest().peers().isYes(a)&&coreFollows(admin,memberId)&&coreFollows(member,adminId),admin,member);
+            byte[] previous=admin.endpoint().sessionId(memberId);
+            admin.offset.addAndGet(5L*S);
+            member.offset.addAndGet(5L*S);
+            admin.endpoint().start(memberId);
+            LanProofRenewalTest.until(()->admin.endpoint().sessionId(memberId)!=null
+                    &&!java.util.Arrays.equals(previous,admin.endpoint().sessionId(memberId))
+                    &&java.util.Arrays.equals(admin.endpoint().sessionId(memberId),member.endpoint().sessionId(adminId)),admin,member);
+            // 番号はこのあと相手の側の作り直しでまた変わり得るので、比べるのはいつも端点の今の番号
+            // The id may change again by a renewal from the other side, so always compare with the endpoint's current id
+            untilStepping("作り直しのあと両側の核が今の番号を知る",()->coreFollows(admin,memberId)&&coreFollows(member,adminId),admin,member);
+            for(var h:List.of(member,admin)) {
+                LanDht dht=dhtOf(h);
+                h.controller.rescanDht();
+                h.drain();
+                LanControllerHarness.until(()->dht.foundCount()+dht.notFoundCount()>=1,admin,member);
+                assertEquals("作り直しのあとも問い合わせと応答が通る",1,dht.foundCount());
+            }
+        }
     }
 
     // ---- DHT が無いときの DHT のパケット（L-3）----

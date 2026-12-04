@@ -11,8 +11,14 @@ import io.github.hidemas_suzuki_aka_ziek.distributak.core.*;
 
 /** 第9段の1グループ・相手1台の保存状態。秘密の所有をまとめる。 */
 final class LanGroup implements AutoCloseable {
-    /** 自分以外の相手の最大数（第12段で 32→128。ADR 0030 答え 190・192）。SessionManager へ渡す台数は自分を含む MAX_PEERS+1（核 C1。答え 181）。揮発の相手は保存した相手の 1 枠を除いて 127 台まで。 */
-    static final int MAX_PEERS=128;
+    /**
+     * 自分以外の相手の最大数（第12段で 32→128。ADR 0030 答え 190・192。DTAK-16 で 128→256。利用者の決定 2026-12-04）。
+     * SessionManager へ渡す台数は自分を含む MAX_PEERS+1（核 C1。答え 181）。揮発の相手は保存した相手の 1 枠を除いて 255 台まで。
+     * <p>
+     * Maximum number of peers other than self (32 to 128 in stage 12, ADR 0030 answers 190 and 192; 128 to 256 in DTAK-16, the user's decision on 2026-12-04).
+     * The size given to SessionManager is MAX_PEERS+1 including self (core C1; answer 181). Up to 255 volatile peers, keeping one slot for the stored peer.
+     */
+    static final int MAX_PEERS=256;
     /** SessionManager へ渡す台数（自分を含む）。LanController の加入と LanGroup.sessions の両方がこの値を使う。 */
     static int coreGroupSize(){return MAX_PEERS+1;}
     byte[] identitySecret,handshakeSecret,administratorSecret,groupKey,groupId,urlAdmin;

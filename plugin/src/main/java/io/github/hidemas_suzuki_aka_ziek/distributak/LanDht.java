@@ -64,7 +64,12 @@ final class LanDht implements DhtLink {
     static final long RESERVE_RETRY=60L*SECOND;
     /** 周期・開始のばらつきの上限（5 分）。 */
     static final int JITTER_MILLIS=5*60*1000;
-    static final int MAX_SEEN=256;
+    /**
+     * 核へ番号を知らせた相手の覚えの上限。相手の枠（LanGroup.MAX_PEERS）と同じにし、生きている相手を押し出さない（DTAK-16）。
+     * <p>
+     * Cap on the peers whose id was told to the core. Same as the peer slots (LanGroup.MAX_PEERS) so a live peer is never evicted (DTAK-16).
+     */
+    static final int MAX_SEEN=LanGroup.MAX_PEERS;
     static final int MAX_KNOWN=256;
     static final int MAX_HANDSHAKES=64;
     static final long[] TRY_OFFSET={0,10L*SECOND,20L*SECOND};
@@ -397,6 +402,7 @@ final class LanDht implements DhtLink {
         if(wallMillis()<0) {
             return;
         }
+        followRenewals();
         node.poll();
         dispatcher.poll();
         if(cfg.management!=null)cfg.management.poll(this);
@@ -549,6 +555,24 @@ final class LanDht implements DhtLink {
         }
     }
 
+    /**
+     * 核へ知らせた相手のセッションが作り直されていたら（同じ相手・新しい番号。2 分ごとの needsRehandshake）、新しい番号を核へ知らせる（DTAK-16）。
+     * 知らせないと核は古い番号で送り、UdpEndpoint.sendIfSession に断られる。揮発の相手は両側が止まる。
+     * セッションが無くなった相手には何もしない（片付けは peerForgotten）。新しい相手は増やさない。
+     * <p>
+     * If the session of a peer already told to the core was renewed (same peer, new id; the 2-minute needsRehandshake), tell the core the new id (DTAK-16).
+     * Otherwise the core sends with the old id and UdpEndpoint.sendIfSession refuses it; for a volatile peer both sides stall.
+     * Nothing is done for a peer whose session is gone (peerForgotten cleans it up). No new peer is added.
+     */
+    private void followRenewals() {
+        for(DhtId id:new ArrayList<>(seen.keySet())) {
+            byte[] current=wire.sessionId(id.bytes());
+            if(current!=null&&!Arrays.equals(current,seen.get(id))) {
+                sessionSeen(id,current);
+            }
+        }
+    }
+
     private void sessionSeen(DhtId peer,byte[] session) {
         byte[] previous=seen.get(peer);
         if(previous!=null&&Arrays.equals(previous,session)) {
@@ -598,7 +622,14 @@ final class LanDht implements DhtLink {
                 }
                 if(message.managed()&&!cfg.management.allowed())return true;
             }
-            sessionSeen(id,session);
+            // 核へ知らせるのは端点の今の番号だけ。作り直しの前に列に入った古い番号の線や、もう無いセッションの線では知らせない
+            // （核の番号を戻さず、相手の覚え seen も増やさない。今の番号は followRenewals が知らせる。DTAK-16）。
+            // Tell the core only the endpoint's current id. A message on an old id queued before a renewal, or on a session that is gone, tells nothing
+            // (the core is not turned back and seen does not grow; followRenewals tells the current id; DTAK-16).
+            byte[] current=wire.sessionId(peer);
+            if(current!=null&&Arrays.equals(current,session)) {
+                sessionSeen(id,session);
+            }
             return dispatcher.receive(peer,session,plain);
         } catch(RuntimeException|LinkageError e) {
             fault();

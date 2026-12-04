@@ -344,7 +344,11 @@ class SessionManagerTest {
             assertNotNull(a.sessions.receive(e.sessions.start(a.id).packet()));
         }
     }
-    /** 台数 129（自分＋128 台。LanGroup.MAX_PEERS=128 と同じ）。保存した相手の 1 枠を残して、揮発の相手は 127 台まで。 */
+    /**
+     * 台数 129（自分＋128 台。第12段の LanGroup.MAX_PEERS。DTAK-16 で 256 にした）。保存した相手の 1 枠を残して、揮発の相手は 127 台まで。
+     * <p>
+     * Group size 129 (self + 128; LanGroup.MAX_PEERS of stage 12, raised to 256 in DTAK-16). One slot is kept for the stored peer; up to 127 volatile peers.
+     */
     @Test void aGroupOf129ReservesOneSlotAndAdmitsOneHundredTwentySevenVolatilePeers() {
         var nodes=new ArrayList<Node>();
         try(var a=new Node(1,129);var stored=new Node(2)) {
