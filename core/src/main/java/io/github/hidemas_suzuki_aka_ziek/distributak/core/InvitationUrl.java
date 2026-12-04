@@ -5,12 +5,9 @@ import com.google.protobuf.CodedInputStream;
 import com.google.protobuf.CodedOutputStream;
 import io.github.hidemas_suzuki_aka_ziek.distributak.core.proto.InvitationSchema;
 import java.io.IOException;
-import java.util.Arrays;
-import java.util.Base64;
 
 /** checksum は認証ではない。URL の受け渡し先を確かめるのは上位の責務。 */
 public final class InvitationUrl {
-    private static final String PREFIX="distributak://join#";
     private static final int ADDRESS=InvitationSchema.Invitation.ADMIN_ADDRESS_FIELD_NUMBER;
     private static final int PORT=InvitationSchema.Invitation.UDP_PORT_FIELD_NUMBER;
     private static final int HANDSHAKE=InvitationSchema.Invitation.HANDSHAKE_PUBLIC_KEY_FIELD_NUMBER;
@@ -19,6 +16,12 @@ public final class InvitationUrl {
     private static final int GROUP=InvitationSchema.Invitation.GROUP_ID_FIELD_NUMBER;
     // 最大: IPv6(18) + port(4) + 32バイト値3個(102)。group_id(34)とchecksumを加えて174バイト。
     private static final int MAX_RAW=174;
+    /**
+     * 種類 join。上限は MAX_RAW の 174 バイト、文字は 232 字。断るときの文は前と同じ。
+     * <p>
+     * The join kind. The maximum is MAX_RAW, 174 bytes, 232 characters. The rejection messages are the same as before.
+     */
+    static final KindedQr.Kind KIND=new KindedQr.Kind("join",MAX_RAW,"招待 URL の形が違います","招待の checksum が合いません");
     private InvitationUrl() {}
     private static byte[] body(Invitation invitation) {
         byte[] secret=invitation.totpSecret();
@@ -33,19 +36,15 @@ public final class InvitationUrl {
         finally { Crypto.wipe(secret); }
     }
     public static String encode(Invitation invitation) {
-        byte[] body=body(invitation), raw=Crypto.concat(body,Crypto.blake2s128(body));
-        try { return PREFIX+Base64.getUrlEncoder().withoutPadding().encodeToString(raw); }
-        finally { Crypto.wipe(body);Crypto.wipe(raw); }
+        byte[] body=body(invitation);
+        try { return KindedQr.encode(KIND,body); }
+        finally { Crypto.wipe(body); }
     }
     public static Invitation decode(String url) {
-        if(url==null || !url.startsWith(PREFIX) || url.length()>PREFIX.length()+232) throw new IllegalArgumentException("招待 URL の形が違います");
-        String encoded=url.substring(PREFIX.length());
-        if(!encoded.matches("[A-Za-z0-9_-]+")) throw new IllegalArgumentException("base64url の形が違います");
-        byte[] raw=Base64.getUrlDecoder().decode(encoded), body=null, secret=null;
+        // 形・base64url・長さ・確かめる値は共通の包みで確かめる（順も前と同じ）。
+        // The shape, base64url, length and checksum are checked by the shared envelope (in the same order as before).
+        byte[] body=KindedQr.decode(KIND,url), secret=null;
         try {
-            if(raw.length<16 || raw.length>MAX_RAW || !Base64.getUrlEncoder().withoutPadding().encodeToString(raw).equals(encoded)) throw new IllegalArgumentException("base64url が正規形ではありません");
-            body=Arrays.copyOf(raw,raw.length-16);
-            if(!Crypto.equal(Crypto.blake2s128(body),Arrays.copyOfRange(raw,raw.length-16,raw.length))) throw new SecurityException("招待の checksum が合いません");
             var in=CodedInputStream.newInstance(body); int seen=0,port=0;byte[] address=null,handshake=null,admin=null,group=null;
             while(!in.isAtEnd()) {
                 int tag=in.readTag(),field=tag>>>3,wire=tag&7;
@@ -66,6 +65,6 @@ public final class InvitationUrl {
                 return invitation;
             } finally { Crypto.wipe(canonical); }
         } catch(IOException e) { throw new IllegalArgumentException("Protocol Buffers が壊れています",e); }
-        finally { Crypto.wipe(raw);Crypto.wipe(body);Crypto.wipe(secret); }
+        finally { Crypto.wipe(body);Crypto.wipe(secret); }
     }
 }
