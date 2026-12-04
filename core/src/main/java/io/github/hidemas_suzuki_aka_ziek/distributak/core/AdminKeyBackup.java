@@ -41,7 +41,7 @@ public final class AdminKeyBackup implements AutoCloseable {
      * Makes a backup of one's own administrator key. Only a key that is listed as BOUND in the administrator list and bound to one's own identity (memberId) can be exported. The given secret is not wiped (the owner wipes it).
      *
      * @param administratorSecret 管理者の秘密の鍵 32 バイト。The 32-byte administrator secret key.
-     * @param administrators 手元で信じている管理者の一覧。The trusted administrator list held locally.
+     * @param administrators 手元の最新の管理者の一覧。{@link AdminState#administrators()} が返すものを渡す（古い版を渡すと、外された鍵を出してしまう）。The latest administrator list held locally. Pass what {@link AdminState#administrators()} returns (passing an older version could export a key that was removed).
      * @param memberId 自分の端末の ID（身元の公開鍵の BLAKE2s）。This device's ID (BLAKE2s of the identity public key).
      * @return QR コードに入れる文字列。The string to put in the QR code.
      * @throws IllegalArgumentException 一覧に BOUND で載る自分の鍵でないとき。When the key is not one's own key listed as BOUND.
@@ -113,7 +113,19 @@ public final class AdminKeyBackup implements AutoCloseable {
      * @return 公開鍵 32 バイト。The 32-byte public key.
      */
     public byte[] administratorKey() { return key.clone(); }
+    /**
+     * 控えに入っていたグループ ID の写し。閉じたあとも読める（秘密ではない）。
+     * <p>
+     * A copy of the group ID in the backup. It can be read after close (it is not secret).
+     *
+     * @return グループ ID 32 バイト。The 32-byte group ID.
+     */
     public byte[] groupId() { return group.clone(); }
+    /**
+     * 秘密の鍵を消し、以後 {@link #administratorSecret()} を断る。何度呼んでもよい。公開鍵とグループ ID は残る。
+     * <p>
+     * Wipes the secret key and refuses {@link #administratorSecret()} afterwards. It may be called more than once. The public key and the group ID remain.
+     */
     @Override public synchronized void close() { closed=true;Crypto.wipe(secret); }
     @Override public String toString() { return "Administrator key backup"; }
 }

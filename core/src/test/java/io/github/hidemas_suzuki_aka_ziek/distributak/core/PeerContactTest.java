@@ -71,25 +71,46 @@ class PeerContactTest {
         byte[] group=bytesField(5,filled(4));
         assertEquals(IPV4,url("peer",Crypto.concat(address,portField,handshake,identity,group)));
         assertThrows(IllegalArgumentException.class,()->PeerContact.decode(IPV4+"="));
-        // 項目の順の入れ替え / Fields out of order
+        // 項目の順の入れ替え
+        // Fields out of order
         assertThrows(IllegalArgumentException.class,()->PeerContact.decode(url("peer",Crypto.concat(portField,address,handshake,identity,group))));
-        // 長すぎる varint / Overlong varint
+        // 長すぎる varint
+        // Overlong varint
         assertThrows(IllegalArgumentException.class,()->PeerContact.decode(url("peer",Crypto.concat(address,varintField(2,(byte)0xd0,(byte)0x86,(byte)0x83,(byte)0x00),handshake,identity,group))));
-        // 重なった項目・知らない項目・足りない項目 / Duplicate, unknown and missing fields
+        // 重なった項目・知らない項目・足りない項目
+        // Duplicate, unknown and missing fields
         assertThrows(IllegalArgumentException.class,()->PeerContact.decode(url("peer",Crypto.concat(address,portField,handshake,identity,group,group))));
         assertThrows(IllegalArgumentException.class,()->PeerContact.decode(url("peer",Crypto.concat(address,portField,handshake,identity,group,bytesField(6,new byte[1])))));
         assertThrows(IllegalArgumentException.class,()->PeerContact.decode(url("peer",Crypto.concat(address,portField,handshake,identity))));
-        // 型の違い / Wrong wire type
+        // 型の違い
+        // Wrong wire type
         assertThrows(IllegalArgumentException.class,()->PeerContact.decode(url("peer",Crypto.concat(address,bytesField(2,new byte[]{1}),handshake,identity,group))));
-        // 長さの違う鍵・番地 / Keys and addresses with wrong lengths
+        // 長さの違う鍵・番地
+        // Keys and addresses with wrong lengths
         assertThrows(IllegalArgumentException.class,()->PeerContact.decode(url("peer",Crypto.concat(address,portField,bytesField(3,new byte[31]),identity,group))));
         assertThrows(IllegalArgumentException.class,()->PeerContact.decode(url("peer",Crypto.concat(bytesField(1,new byte[5]),portField,handshake,identity,group))));
-        // 口の番号 0 / Port number 0
+        // 口の番号 0
+        // Port number 0
         assertThrows(IllegalArgumentException.class,()->PeerContact.decode(url("peer",Crypto.concat(address,varintField(2,(byte)0),handshake,identity,group))));
-        // 壊れた Protocol Buffers と空 / Broken Protocol Buffers and empty body
+        // 壊れた Protocol Buffers と空
+        // Broken Protocol Buffers and empty body
         assertThrows(IllegalArgumentException.class,()->PeerContact.decode(url("peer",new byte[]{10,127})));
         assertThrows(IllegalArgumentException.class,()->PeerContact.decode(url("peer",new byte[0])));
         assertThrows(IllegalArgumentException.class,()->PeerContact.decode("distributak://peer#"));
+    }
+    /**
+     * 最後の文字の余りのビットが 0 でないものは、確かめる値より先に正規でない形として断る（IPv4 は 'A'→'B'、IPv6 は 'o'→'p'）。
+     * <p>
+     * A last character with non-zero spare bits is rejected as non-canonical before the checksum (IPv4: 'A' to 'B', IPv6: 'o' to 'p').
+     */
+    @Test void lastCharacterWithNonZeroSpareBitsIsRejected() {
+        for(String url:new String[]{IPV4,IPV6}) {
+            String encoded=url.substring(url.indexOf('#')+1);
+            assertNotEquals(0,encoded.length()%4);
+            String spare=url.substring(0,url.length()-1)+(char)(url.charAt(url.length()-1)+1);
+            var error=assertThrows(IllegalArgumentException.class,()->PeerContact.decode(spare));
+            assertEquals("base64url が正規形ではありません",error.getMessage());
+        }
     }
     @Test void lengthLimitsAreEnforced() {
         // 最大は IPv6 で 140 バイト（中身 124 と確かめる値 16）、文字は 187 字。

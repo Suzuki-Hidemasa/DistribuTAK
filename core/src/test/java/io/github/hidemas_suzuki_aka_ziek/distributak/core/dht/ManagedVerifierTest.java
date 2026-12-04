@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.hidemas_suzuki_aka_ziek.distributak.core.dht;
 
+import io.github.hidemas_suzuki_aka_ziek.distributak.core.AdminBinding;
+import io.github.hidemas_suzuki_aka_ziek.distributak.core.AdminControl;
 import io.github.hidemas_suzuki_aka_ziek.distributak.core.AdminProofFixtures;
 import io.github.hidemas_suzuki_aka_ziek.distributak.core.AdminRecords;
 import io.github.hidemas_suzuki_aka_ziek.distributak.core.AdminState;
@@ -279,6 +281,91 @@ class ManagedVerifierTest {
         expect(ACCEPTED,verifier.judgeStore(latestAdmins(winner,1,0),null,state.administratorsAt(0).binding(pub(1)).memberId()));
         expect(INVALID,judge(history(winner,1,0),null));
         expect(INVALID,judge(latestAdmins(list(1,NOW-2000,1,1,2),1,0),null));
+    }
+
+    // ---- 控えから戻した鍵の引き継ぎ（案 (b)。04 §4.5・§8.1） ----
+    // ---- handover of a key restored from a backup (option (b), 04 §4.5, §8.1) ----
+    final byte[] identityX=secret(70);
+    final byte[] identityY=secret(71);
+    byte[] memberOf(byte[] identity){return Crypto.blake2s(Crypto.ed25519Public(identity));}
+    /**
+     * 管理者 n の鍵を、身元 identity に BOUND で結ぶ。
+     * <p>
+     * Binds administrator n's key to the identity as BOUND.
+     */
+    AdminBinding boundTo(int n,byte[] identity){
+        var proof=AdminControl.keyProof(GROUP,new byte[16],0,identity,secret(n));
+        return AdminBinding.bound(pub(n),proof.memberId(),proof.encode());
+    }
+    AdminBinding kept(int n){return state.administrators().binding(pub(n));}
+    /**
+     * 管理者 1 の鍵（戻した鍵）が署名する版 1。
+     * <p>
+     * Version 1 signed by administrator 1's key (the restored key).
+     */
+    AdminRecords.Record handover(AdminBinding... bindings){return AdminRecords.administrators(GROUP,1,NOW,java.util.List.of(bindings),secret(1));}
+    byte[] identityOf(int n){return Crypto.blake2s(Crypto.concat(new byte[]{73,68},secret(n)));}
+
+    @Test void restoredKeyHandoverIsStoredFromTheNewMember() {
+        var inner=handover(kept(2),boundTo(3,identityX));
+        assertTrue(state.continuesChain(inner));
+        expect(ACCEPTED,verifier.judgeStore(latestAdmins(inner,1,0),null,memberOf(identityX)));
+        expect(ACCEPTED,verifier.judgeStore(history(inner,1,0),null,memberOf(identityX)));
+        // STORE でない道は今までどおり。
+        // The non-STORE path is unchanged.
+        expect(ACCEPTED,judge(latestAdmins(inner,1,0),null));
+        // 戻した鍵の元の持ち主からの STORE も、今までの自己削除の決まりで受ける。
+        // A STORE from the original owner of the restored key is also accepted under the existing self-removal rule.
+        expect(ACCEPTED,verifier.judgeStore(latestAdmins(inner,1,0),null,memberOf(identityOf(1))));
+        assertEquals(0,state.administrators().version());
+    }
+    @Test void handoverRequiresTheAddedKeyToBeBoundToTheSender() {
+        var inner=handover(kept(2),boundTo(3,identityX));
+        expect(INVALID,verifier.judgeStore(latestAdmins(inner,1,0),null,memberOf(identityY)));
+        expect(INVALID,verifier.judgeStore(latestAdmins(inner,1,0),null,memberOf(identityOf(2))));
+    }
+    @Test void handoverAddsExactlyOneKeyAndRemovesOnlyTheRestoredKey() {
+        byte[] x=memberOf(identityX);
+        // 2 つの鍵を BOUND で足す。
+        // Two keys are added as BOUND.
+        expect(INVALID,verifier.judgeStore(latestAdmins(handover(kept(2),boundTo(3,identityX),boundTo(4,identityY)),1,0),null,x));
+        // 同じ数のまま 2 つを外して 2 つを足す（どちらの送り手でも断る）。
+        // Two keys are removed and two are added, keeping the same size (refused for either sender).
+        var swapped=latestAdmins(handover(boundTo(3,identityX),boundTo(4,identityY)),1,0);
+        expect(INVALID,verifier.judgeStore(swapped,null,x));
+        expect(INVALID,verifier.judgeStore(swapped,null,memberOf(identityY)));
+        // 2 つの鍵を外す。
+        // Two keys are removed.
+        expect(INVALID,verifier.judgeStore(latestAdmins(handover(boundTo(3,identityX)),1,0),null,x));
+        // 戻した鍵を外さない。
+        // The restored key is not removed.
+        expect(INVALID,verifier.judgeStore(latestAdmins(handover(kept(1),kept(2),boundTo(3,identityX)),1,0),null,x));
+        // ほかの管理者の対応を書き換える（別の所持証明に差し替える）。
+        // Another administrator's binding is rewritten (replaced by a different possession proof).
+        var proof=AdminControl.keyProof(GROUP,new byte[]{1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},0,identityOf(2),secret(2));
+        var rewritten=AdminBinding.bound(pub(2),proof.memberId(),proof.encode());
+        expect(INVALID,verifier.judgeStore(latestAdmins(handover(rewritten,boundTo(3,identityX)),1,0),null,x));
+    }
+    @Test void handoverOfAnUnknownKeyIsRefused() {
+        var first=AdminRecords.list(AdminRecords.Kind.ADMINS,GROUP,0,NOW-2000,java.util.List.of(pub(1),pub(2)),secret(1));
+        state=new AdminState(GROUP,pub(1),clock,new InMemoryAdminRecordStore());
+        state.bootstrap(first,AdminRecords.signAnchor(first,secret(1)));
+        verifier=new ManagedVerifier(new AdminStateTrust(state),clock);
+        expect(INVALID,verifier.judgeStore(latestAdmins(handover(kept(2),boundTo(3,identityX)),1,0),null,memberOf(identityX)));
+    }
+    @Test void afterTheHandoverTheResendIsDuplicateAndTheRestoredKeyCannotSignAgain() {
+        var inner=handover(kept(2),boundTo(3,identityX));
+        var held=latestAdmins(inner,1,0);
+        assertTrue(state.acceptAdministrators(inner,v->fail()));
+        expect(DUPLICATE,verifier.judgeStore(held,held,memberOf(identityX)));
+        // 古い控えでもう一度戻そうとしても、戻した鍵はもう一覧に無い。
+        // A second restore from an old backup fails because the restored key is no longer in the list.
+        var again=AdminRecords.administrators(GROUP,2,NOW,java.util.List.of(kept(2),kept(3),boundTo(4,identityY)),secret(1));
+        expect(INVALID,verifier.judgeStore(latestAdmins(again,1,1),null,memberOf(identityY)));
+        // 新しい鍵は、自分の身元から普通に次の版を出せる。
+        // The new key can publish the next version normally from its own identity.
+        var next=AdminRecords.administrators(GROUP,2,NOW,java.util.List.of(kept(2),kept(3)),secret(3));
+        expect(ACCEPTED,verifier.judgeStore(latestAdmins(next,3,1),null,memberOf(identityX)));
     }
 
     // ---- 対応しない種類 / unsupported kinds ----

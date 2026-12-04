@@ -51,4 +51,27 @@ class InvitationUrlGoldenTest {
         assertThrows(SecurityException.class,()->InvitationUrl.decode(flipChecksum(IPV4)));
         assertThrows(SecurityException.class,()->InvitationUrl.decode(flipChecksum(IPV6)));
     }
+    /**
+     * 断るときの文と、確かめる順（前置きと長さ → 文字 → 確かめる値）が共通化の前と同じこと。
+     * <p>
+     * The rejection messages and the check order (prefix and length, then characters, then checksum) are the same as before the sharing.
+     */
+    @Test void rejectionMessagesAndOrderAreUnchanged() {
+        String shape="招待 URL の形が違います";
+        String chars="base64url の形が違います";
+        String checksum="招待の checksum が合いません";
+        assertEquals(shape,assertThrows(IllegalArgumentException.class,()->InvitationUrl.decode(null)).getMessage());
+        assertEquals(shape,assertThrows(IllegalArgumentException.class,()->InvitationUrl.decode(IPV4.replace("join#","peer#"))).getMessage());
+        // 長すぎて文字も違うときは、長さを先に断る。
+        // When the string is too long and also has bad characters, the length is rejected first.
+        assertEquals(shape,assertThrows(IllegalArgumentException.class,()->InvitationUrl.decode("distributak://join#"+"!".repeat(233))).getMessage());
+        assertEquals(chars,assertThrows(IllegalArgumentException.class,()->InvitationUrl.decode(IPV4+"=")).getMessage());
+        // 招待の文字列は長さが 4 の倍数で余りのビットがないので、正規でない形は「=」を付けた形だけを見る（上の文字の検査で断る）。
+        // The invitation strings have a length that is a multiple of 4 and no spare bits, so the only non-canonical form checked is the one with "=" (rejected by the character check above).
+        assertEquals(0,(IPV4.length()-"distributak://join#".length())%4);
+        // 確かめる値の 16 バイトに足りない短さは、確かめる値より先に断る。
+        // A body shorter than the 16-byte checksum is rejected before the checksum.
+        assertEquals("base64url が正規形ではありません",assertThrows(IllegalArgumentException.class,()->InvitationUrl.decode("distributak://join#AAAA")).getMessage());
+        assertEquals(checksum,assertThrows(SecurityException.class,()->InvitationUrl.decode(flipChecksum(IPV4))).getMessage());
+    }
 }
