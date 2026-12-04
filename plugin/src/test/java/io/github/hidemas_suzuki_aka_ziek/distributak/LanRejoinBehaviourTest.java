@@ -60,18 +60,27 @@ public class LanRejoinBehaviourTest {
         byte[] state=pair[1].state.value.clone();
         try(var admin=new LanControllerHarness(pair[0]);var member=new LanControllerHarness(pair[1])){
             assertTrue(member.ui.last.rejoin);assertFalse(member.ui.last.running);
-            assertNull(LanBehaviourWiringTest.group(member).management);
-            pair[1].stopMarker.bytes[0]^=1;pair[1].stopMarker.bytes[StopMarker.SLOT_BYTES]^=1;
-            assertEquals(StopMarker.Status.INVALID,pair[1].stopMarker.marker().inspect().status());
-            byte[] invalid=pair[1].stopMarker.bytes.clone();int writes=pair[1].stopMarker.writes;
+            // 期限切れのメンバーは加入まで読み込まないので、保存から版 5 のままであることを確かめる。
+            // An expired member is not loaded until join, so confirm from storage that it is still version 5.
+            assertEquals(5,java.nio.ByteBuffer.wrap(pair[1].envelope.open(pair[1].state.value)).getInt());
+            try(var saved=pair[1].load(CLOCK)){assertNull(saved.management);}
+            // 加入の折り返しで仮の保存をする直前（読み込みのあと）に印を壊す。
+            // Break the marker just before the join callback stages the result, after load.
+            byte[][] invalid=new byte[1][];int[] writes=new int[1];
+            pair[1].beforeStage=()->{
+                pair[1].beforeStage=()->{};
+                pair[1].stopMarker.bytes[0]^=1;pair[1].stopMarker.bytes[StopMarker.SLOT_BYTES]^=1;
+                invalid[0]=pair[1].stopMarker.bytes.clone();writes[0]=pair[1].stopMarker.writes;
+            };
             member.beginJoin(admin);
-            LanControllerHarness.until(()->!member.ui.last.busy,admin,member);
+            LanControllerHarness.until(()->invalid[0]!=null&&!member.ui.last.busy&&LanControllerHarness.field(member.controller,"joiningOperation")==null,admin,member);
+            assertEquals(StopMarker.Status.INVALID,pair[1].stopMarker.marker().inspect().status());
             assertTrue(member.ui.last.text.contains("保存した停止の記録を確かめられません。通信を止めています"));
             assertFalse(member.ui.last.running);assertFalse(member.ui.last.operationsReady);
             assertTrue(LanBehaviourWiringTest.group(member).invalidStopMarker);
             member.offset.addAndGet(300_000_000_000L);member.tick();member.tick();
             assertTrue(member.ui.last.text.contains("保存した停止の記録を確かめられません。通信を止めています"));
-            assertEquals(writes,pair[1].stopMarker.writes);assertArrayEquals(invalid,pair[1].stopMarker.bytes);
+            assertEquals(writes[0],pair[1].stopMarker.writes);assertArrayEquals(invalid[0],pair[1].stopMarker.bytes);
             assertArrayEquals(state,pair[1].state.value);
         }
     }

@@ -57,8 +57,11 @@ public class RecoveryControllerTest {
         var wall=new LanAutomaticRenewalTest.Wall();
         var disk=new LanControllerHarness.Disk(LanControllerHarness.freePort());
         try(var g=LanGroup.create(disk.port(),LanControllerHarness.CLOCK,new java.security.SecureRandom())){
-            disk.save(g);disk.enableSix();
+            // 版 5 のうちに同期の記録も初期化しておく。初期化がまだだと起動の loadSync が群を保存し、版 6 に移ってしまう。
+            // Initialize the sync record while still at version 5; otherwise the startup loadSync saves the group and moves it to version 6.
+            disk.save(g);disk.loadSync(g);disk.enableSix();
         }
+        assertEquals(5,java.nio.ByteBuffer.wrap(disk.envelope.open(disk.state.value)).getInt());
         try(var h=new LanControllerHarness(disk,CotPort.NONE,wall)){
             var endpoint=h.endpoint();
             assertNotNull(endpoint);assertEquals(1,h.link.opens);assertTrue(h.ui.last.operationsReady);

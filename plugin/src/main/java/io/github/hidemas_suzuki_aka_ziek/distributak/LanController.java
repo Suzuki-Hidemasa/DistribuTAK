@@ -1135,6 +1135,9 @@ final class LanController implements AutoCloseable {
         final AtomicReference<LanGroup> candidate=new AtomicReference<>();
         final AtomicReference<LanRuntime.Pending> staged=new AtomicReference<>();
         volatile boolean fatal;
+        // 仮の保存で版 5 の停止印の破損に気づいたら立てる。失敗のあとに前のグループへ写す（DTAK-20。04 §4.5）。
+        // Set when staging finds a broken version 5 stop marker; copied to the previous group after the failure (DTAK-20, 04 §4.5).
+        volatile boolean invalidStopMarker;
         volatile SessionManager sessions;
         Future<AdminRecords.Record> future;
         JoinOperation(byte[] identity,byte[] handshake,long epoch){this.identity=identity.clone();this.handshake=handshake.clone();this.epoch=epoch;}
@@ -1173,7 +1176,10 @@ final class LanController implements AutoCloseable {
                             if(stopped||epoch!=generation.get())throw new Abandoned();
                             manager=new SessionManager(joined.state(),joined.certificate(),operation.handshake,candidate.groupKey,candidate.keyVersion,clock,runtime.nanos,LanGroup.coreGroupSize());
                             operation.candidate.set(candidate);candidate=null;SessionManager result=manager;operation.sessions=result;manager=null;return result;
-                        }catch(Exception e){if(!(e instanceof Abandoned)&&!rejoin)operation.fatal=true;throw new IllegalStateException("加入結果を保存できません");}
+                        }catch(Exception e){
+                            if(candidate!=null&&candidate.invalidStopMarker)operation.invalidStopMarker=true;
+                            if(!(e instanceof Abandoned)&&!rejoin)operation.fatal=true;throw new IllegalStateException("加入結果を保存できません");
+                        }
                         finally{if(candidate!=null)candidate.close();if(manager!=null)manager.close();}
                     });
                     joiner=null;
@@ -1564,13 +1570,25 @@ final class LanController implements AutoCloseable {
     /** futureとcloseのどちらが先でも、この処理で加入を片付ける。 */
     private void failedJoin(){
         JoinOperation operation=joiningOperation;
-        restoreFailedJoin(operation==null?null:operation.previous,operation==null?null:operation.priorReconnect,false);
+        restoreFailedJoin(operation==null?null:operation.previous,operation==null?null:operation.priorReconnect,false,operation!=null&&operation.invalidStopMarker);
     }
-    private void restoreFailedJoin(LanGroup previous,ReconnectSupervisor prior,boolean clockFailure){
+    private void restoreFailedJoin(LanGroup previous,ReconnectSupervisor prior,boolean clockFailure){restoreFailedJoin(previous,prior,clockFailure,false);}
+    /**
+     * 入り直しの失敗のあと前のグループに戻す。仮の保存で停止印の破損に気づいていたら、前のグループにも止める印を立て、口を開き直さない（DTAK-20。04 §4.5）。
+     * <p>
+     * Return to the previous group after a failed rejoin. If staging found a broken stop marker, set the stop flags on the previous group too and do not reopen the endpoint (DTAK-20, 04 §4.5).
+     *
+     * @param previous 前のグループ。新規の加入なら null。The previous group, or null for a new join.
+     * @param prior 前のつなぎ直しの状態。The previous reconnect state.
+     * @param clockFailure 時計の失敗なら true。True for a clock failure.
+     * @param brokenMarker 停止印の破損に気づいたなら true。True when a broken stop marker was found.
+     */
+    private void restoreFailedJoin(LanGroup previous,ReconnectSupervisor prior,boolean clockFailure,boolean brokenMarker){
         stopNetwork();
         if(previous!=null){
             group=previous;reconnect.restore(prior);
-            if(!certificateExpired)try{openMember();}catch(Exception e){reconnect.stop();releaseGroup();}
+            if(brokenMarker){previous.storageBlocked=true;previous.invalidStopMarker=true;invalidStopMarker=true;storageStopped=true;reconnect.stop();}
+            else if(!certificateExpired)try{openMember();}catch(Exception e){reconnect.stop();releaseGroup();}
         }else releaseGroup();
         if(ready)message=clockFailure?CLOCK:previous!=null&&certificateExpired?EXPIRED:JOIN_FAILED;
         main.accept(()->{if(!stopped)ui.hideSensitive();});
