@@ -32,6 +32,8 @@ public class AdminRemovalWindowTest {
         var matcher=java.util.regex.Pattern.compile(LanController.STAGE_TWO_PEERS+"(\\d+) 件").matcher(text);
         assertTrue(text,matcher.find());return Integer.parseInt(matcher.group(1));
     }
+    static long logs(LanControllerHarness h,String line){return h.logs.stream().filter(line::equals).count();}
+    static final String NEXT="LAN_ADMIN_NEXT_VERSION",NEXT_FAILED="LAN_ADMIN_NEXT_VERSION_FAILED";
     static void confirmStageTwo(UnknownOnlineTest.Pair p)throws Exception{
         // 証明書を出し直すには、前の発行より時計が進んでいる必要がある（試験の時計は止まっている）。
         // Reissuing certificates needs the clock to be past the previous issue (the test clock is fixed).
@@ -61,11 +63,15 @@ public class AdminRemovalWindowTest {
     @Test public void stageTwoPublishesNPlusThreeAndDoesNotShowCancellation()throws Exception{
         try(var p=AdminRestoreStageOneTest.ready()){
             long n=restored(p);
+            long published=logs(p.a,NEXT);
             confirmStageTwo(p);
             LanProofRenewalTest.until(()->version(p.m)==n+3,p.a,p.m);
             LanProofRenewalTest.until(()->version(p.a)==n+3,p.a,p.m);
             ticks(30,p.a,p.m);
             assertEquals(n+3,version(p.m));
+            // 自分が外された管理者（元の端末）は、次の版を出さない。
+            // The administrator that was itself removed (the original device) does not publish the next version.
+            assertEquals(published,logs(p.a,NEXT));assertFalse(group(p.a).isAdministrator());
             for(String text:p.m.ui.statusTexts)assertFalse(text.contains("操作を取り消しました"));
             assertTrue(p.m.ui.last.text.contains("次の版も出しました"));
         }
@@ -86,7 +92,15 @@ public class AdminRemovalWindowTest {
             assertNotNull(p.m.endpoint());
             assertFalse((boolean)LanControllerHarness.field(p.m.controller,"committedNotApplied"));
             for(String text:p.m.ui.statusTexts)assertFalse(text.contains("操作を取り消しました"));
+            // 出し直しは 60 秒に 1 回まで。待つ間は試さない。
+            // Retries happen at most once per 60 s. Nothing is tried while waiting.
+            long failures=logs(p.m,NEXT_FAILED);assertTrue(failures>=1);
             ticks(5,p.m);
+            assertEquals(n+2,version(p.m));assertEquals(failures,logs(p.m,NEXT_FAILED));
+            p.m.offset.addAndGet(LanController.WINDOW_RETRY_NANOS/2);ticks(3,p.m);
+            assertEquals(failures,logs(p.m,NEXT_FAILED));
+            p.m.offset.addAndGet(LanController.WINDOW_RETRY_NANOS/2);ticks(1,p.m);
+            assertEquals(failures+1,logs(p.m,NEXT_FAILED));ticks(3,p.m);assertEquals(failures+1,logs(p.m,NEXT_FAILED));
             assertEquals(n+2,version(p.m));
             failing.set(false);
             p.m.offset.addAndGet(LanController.WINDOW_RETRY_NANOS);
@@ -161,13 +175,13 @@ public class AdminRemovalWindowTest {
         }
     }
     /**
-     * 元の端末がいないときの段階 2（今の動きとして固定する）: 保存した相手の証明書（元の端末のもの）が戻した鍵の署名なので、
-     * N+2 では所属を保存できず、段階 2 は取り消される。版は N+1 のままで、段階 2 のボタンは残る（元の端末が戻ったときに進められるかは確かめていない。04 §8.1 の未決）。
+     * 元の端末がいないときの段階 2（2026-12-05 の利用者の決定）: 保存した相手の証明書（元の端末のもの）は戻した鍵の署名なので、
+     * N+2 の保存で、その相手を捨てる。段階 2 は終わり、N+3 まで進む。読み直しても相手は無く、止まりもしない。
      * <p>
-     * Stage 2 without the original device (pinned as the current behaviour): the saved peer certificate (the original device's) is signed by the restored key,
-     * so the membership cannot be saved at N+2 and stage 2 is cancelled. The version stays at N+1 and the stage-2 button remains (whether it can proceed once the original device is back is not verified; open item in 04 §8.1).
+     * Stage 2 without the original device (the user's decision of 2026-12-05): the saved peer certificate (the original device's) is signed by the restored key,
+     * so the N+2 save drops that peer. Stage 2 completes and proceeds to N+3. After reloading, there is no peer and nothing is blocked.
      */
-    @Test public void stageTwoWithoutTheOriginalDeviceIsCancelled()throws Exception{
+    @Test public void stageTwoWithoutTheOriginalDeviceDropsItAndReachesNPlusThree()throws Exception{
         try(var p=AdminRestoreStageOneTest.ready()){
             long n=restored(p);
             p.a.controller.close();p.a.drain();
@@ -176,10 +190,24 @@ public class AdminRemovalWindowTest {
             p.m.controller.disconnect();p.m.drain();
             p.m.controller.connect();p.m.drain();
             LanProofRenewalTest.until(()->p.m.ui.last.stageTwo&&p.m.ui.last.text.contains("切り替えを待つ接続中の相手: 0 件"),p.m);
+            assertNotNull(group(p.m).peerCertificate);
             confirmStageTwo(p);
-            LanProofRenewalTest.until(()->p.m.ui.last.text.contains("操作を取り消しました"),p.m);
+            LanProofRenewalTest.until(()->version(p.m)==n+3,p.m);
             ticks(5,p.m);
-            assertEquals(n+1,version(p.m));assertTrue(p.m.ui.last.stageTwo);assertNotNull(p.m.endpoint());
+            assertEquals(n+3,version(p.m));assertFalse(p.m.ui.last.stageTwo);assertNotNull(p.m.endpoint());
+            assertNull(group(p.m).peerCertificate);
+            for(String text:p.m.ui.statusTexts)assertFalse(text.contains("操作を取り消しました"));
+            assertTrue(p.m.ui.statusTexts.stream().anyMatch(text->text.contains(LanController.SIGNER_REMOVED_PEER)));
+            // 捨てたあと、定期の処理が同じ相手を保存し直して捨て直すことを繰り返さない（保存の番号が進まず、印と文が残る）。
+            // After the drop, periodic processing does not keep re-saving and re-dropping the same peer (the save number stays, the mark and the text remain).
+            long sequence=group(p.m).saveSeq;
+            ticks(10,p.m);
+            assertEquals(sequence,group(p.m).saveSeq);assertNull(group(p.m).peerCertificate);
+            assertTrue(group(p.m).signerRemovedPeerForgotten);assertTrue(p.m.ui.last.text.contains(LanController.SIGNER_REMOVED_PEER));
+            try(var saved=p.m.disk.load(p.wall)){
+                assertEquals(n+3,saved.state.administrators().version());assertNull(saved.peerCertificate);
+                assertFalse(saved.storageBlocked);assertTrue(saved.isAdministrator());
+            }
         }
     }
     /**
@@ -198,7 +226,6 @@ public class AdminRemovalWindowTest {
             var removal=AdminRecords.administrators(m.groupId,n+2,p.wall.millis(),java.util.List.of(current.binding(aKey)),aSecret);
             assertTrue(m.state.acceptAdministrators(removal,v->fail()));
             ticks(2,p.m);
-            assertNull(LanControllerHarness.field(p.m.controller,"restoredKey"));
             assertFalse(p.m.ui.last.stageTwo);assertFalse(p.m.ui.last.text.contains("段階 2 を待っています"));
             p.m.controller.beginStageTwo(p.m.controller.ticket());p.m.drain();
             assertNull(p.m.ui.confirmation);
@@ -216,10 +243,102 @@ public class AdminRemovalWindowTest {
             assertNull(p.m.endpoint());assertFalse(p.m.ui.last.stageTwo);
             p.m.controller.connect();p.m.drain();
             LanProofRenewalTest.until(()->p.m.ui.last.stageTwo,p.a,p.m);
-            assertNotNull(LanControllerHarness.field(p.m.controller,"restoredKey"));
+            assertNotNull(group(p.m).restored.key());
             p.m.controller.erase();p.m.drain();
-            assertNull(LanControllerHarness.field(p.m.controller,"restoredKey"));
-            assertTrue(((java.util.List<?>)LanControllerHarness.field(p.m.controller,"restoredRecords")).isEmpty());
+            // 覚えはグループの保存にあるので、消去でグループと一緒に消える。
+            // The memory lives in the group's save, so erasing removes it together with the group.
+            assertNull(LanControllerHarness.field(p.m.controller,"group"));assertTrue(p.m.disk.erased);
+        }
+    }
+    /**
+     * 他の管理者が署名した、鍵を減らした版を受けただけの管理者は、次の版を出さない（N+3 は署名した管理者だけが出す）。
+     * 段階 1 のあと、元の端末（A）に、B が自分（B）を外して A だけを残す N+2 を受けさせる。
+     * <p>
+     * An administrator that only received a key-removing version signed by another administrator does not publish the next version (only the signer publishes N+3).
+     * After stage 1, the original device (A) receives N+2 in which B removes itself and keeps only A.
+     */
+    @Test public void administratorThatOnlyReceivedARemovalDoesNotPublish()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            long n=restored(p);ticks(3,p.a);
+            long published=logs(p.a,NEXT);
+            var a=group(p.a);var current=a.state.administrators();
+            byte[] bSecret=group(p.m).administratorSecret;byte[] own=Crypto.ed25519Public(a.administratorSecret);
+            var removal=AdminRecords.administrators(a.groupId,n+2,p.wall.millis(),java.util.List.of(current.binding(own)),bSecret);
+            assertTrue(a.state.acceptAdministrators(removal,v->fail()));
+            ticks(10,p.a);
+            assertNotNull(p.a.ui.last.text,group(p.a));
+            assertEquals(n+2,version(p.a));assertEquals(published,logs(p.a,NEXT));assertTrue(group(p.a).isAdministrator());
+        }
+    }
+    /**
+     * 同じ版で自分の外しが負けた管理者は、次の版を出さない（最新の版の署名者が自分でないため）。
+     * 元の端末（A）が自分の N+2（B を外す）を持ったあと、あとの署名時刻で順位が上の B の N+2'（B が自分を外す）を受ける。
+     * <p>
+     * An administrator whose own removal lost at the same version does not publish the next version (the latest version is not signed by itself).
+     * After the original device (A) holds its own N+2 (removing B), it receives B's N+2' (B removing itself) with a later signing time that ranks higher.
+     */
+    @Test public void administratorThatLostAtTheSameVersionDoesNotPublish()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            long n=restored(p);ticks(3,p.a);
+            long published=logs(p.a,NEXT);
+            var a=group(p.a);var current=a.state.administrators();
+            byte[] bSecret=group(p.m).administratorSecret;byte[] own=Crypto.ed25519Public(a.administratorSecret);
+            var keep=java.util.List.of(current.binding(own));
+            // 間に定期の処理を挟まずに、続けて受ける。
+            // Receive both in a row without periodic processing in between.
+            var mine=AdminRecords.administrators(a.groupId,n+2,p.wall.millis(),keep,a.administratorSecret);
+            var winner=AdminRecords.administrators(a.groupId,n+2,p.wall.millis()+1,keep,bSecret);
+            assertTrue(a.state.acceptAdministrators(mine,v->fail()));assertTrue(a.state.acceptAdministrators(winner,v->fail()));
+            ticks(10,p.a);
+            assertNotNull(p.a.ui.last.text,group(p.a));
+            assertEquals(n+2,version(p.a));assertArrayEquals(winner.encode(),group(p.a).state.administrators().encode());
+            assertEquals(published,logs(p.a,NEXT));
+        }
+    }
+    /**
+     * 上の 2 つの試験の対照: 同じ注入の形で、自分の外し（N+2）だけを持つと、決まりで次の版を出す。
+     * <p>
+     * Control for the two tests above: with the same injection, holding only our own removal (N+2) makes the rule publish the next version.
+     */
+    @Test public void ownRemovalAloneIsFollowedByTheNextVersion()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            long n=restored(p);ticks(3,p.a);
+            long published=logs(p.a,NEXT);
+            var a=group(p.a);var current=a.state.administrators();byte[] own=Crypto.ed25519Public(a.administratorSecret);
+            var mine=AdminRecords.administrators(a.groupId,n+2,p.wall.millis(),java.util.List.of(current.binding(own)),a.administratorSecret);
+            assertTrue(a.state.acceptAdministrators(mine,v->fail()));
+            ticks(10,p.a);
+            assertEquals(n+3,version(p.a));assertEquals(published+1,logs(p.a,NEXT));
+        }
+    }
+    /**
+     * 消去の途中で保存先の消去が失敗しても、グループを手放し、戻した鍵の覚えもグループと一緒に手放す（段階 2 のボタンも出ない）。
+     * <p>
+     * Even if erasing the storage fails midway, the group is released and the restored-key memory with it (the stage-2 button is not shown either).
+     */
+    @Test public void failedEraseStillReleasesTheGroupWithTheRestoredMemory()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            restored(p);
+            var g=group(p.m);assertNotNull(g.restored.key());
+            p.m.disk.afterStop=()->{throw new IllegalStateException("消去の途中で失敗しました");};
+            p.m.controller.erase();p.m.drain();
+            // グループを手放し、覚えもグループと一緒に手放す（保存は消去が失敗した所まで残り、ほかの所属の値と同じ扱いになる）。
+            // The group is released and the memory with it (the save remains as far as the erase failed, handled like the other membership values).
+            assertNull(LanControllerHarness.field(p.m.controller,"group"));assertFalse(p.m.ui.last.stageTwo);
+        }
+    }
+    /**
+     * 段階 2 を終えた印が、窓が開かないまま残らない。あとのふつうの外しの N+3 で「戻した鍵を外し…」と出さない。
+     * <p>
+     * The stage-2-finished mark does not linger while the window never opens, so a later ordinary removal's N+3 does not say "removed the restored key...".
+     */
+    @Test public void stageTwoFinishedMarkDoesNotLingerWithoutAWindow()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            ticks(3,p.a);
+            var field=LanController.class.getDeclaredField("stageTwoFinished");field.setAccessible(true);
+            field.set(p.a.controller,true);
+            ticks(2,p.a);
+            assertFalse((boolean)field.get(p.a.controller));
         }
     }
     /**

@@ -94,7 +94,7 @@ final class GroupStateStorage {
             if(finished)throw new IllegalStateException("仮の保存は確定か取消済みです");
             try{
                 if(candidate!=null&&!ManagementState.sameSnapshot(group.state.snapshot(),candidate.management.snapshot))throw new SecurityException("仮の管理状態が変わっています");
-                byte[] current=candidate==null?group.encode():group.encodeSix(candidate.management,candidate.management.generation,candidate.digest,null,group.keyVersion);
+                byte[] current=candidate==null?group.encode():group.encodeSix(candidate.management,candidate.management.generation,candidate.digest,null,group.keyVersion,false,candidate.restored);
                 try{if(!Crypto.equal(digest,Crypto.blake2s(current)))throw new SecurityException("仮の保存の中身が変わっています");}
                 finally{Crypto.wipe(current);}
                 staged.commit();
@@ -165,7 +165,7 @@ final class GroupStateStorage {
         var oldAddress=group.peerAddress;byte[] pin=group.pendingHandshake;var pinAddress=group.pendingAddress;
         byte[] id=Crypto.blake2s(certificate.field(0)),renewal=group.removeRenewal(id);
         group.peerCertificate=certificate;group.peerAddress=address;group.pendingHandshake=null;group.pendingAddress=null;
-        try{save(group);group.retainPeerCertificatePermission();Crypto.wipe(pin);Crypto.wipe(renewal);return true;}
+        try{save(group);group.retainPeerCertificatePermission();group.signerRemovedPeerForgotten=false;group.signerRemovedPeerReplaced=false;Crypto.wipe(pin);Crypto.wipe(renewal);return true;}
         catch(Exception e){group.peerCertificate=previous;group.peerAddress=oldAddress;group.pendingHandshake=pin;group.pendingAddress=pinAddress;group.restoreRenewal(id,renewal);throw e;}
     }
     void observeSize(int size){large=size>512*1024;if(large)diagnostic("LAN_STATE_LARGE");}
