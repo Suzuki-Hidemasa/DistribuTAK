@@ -202,7 +202,7 @@ final class LanController implements AutoCloseable {
             }
             if(endpoint==null)releaseGroup();
         });
-        worker.repeat(()->{if(!stopped)try{poll();}catch(Exception e){fail("状態を確かめられません。通信を停止しました");}});
+        worker.repeat(()->{if(!stopped)try{poll();stopForInvalidStopMarker();}catch(Exception e){fail("状態を確かめられません。通信を停止しました");}});
         worker.repeatSync(()->{if(!stopped)try{pollSync();}catch(CotSync.ExternalCapacityException e){externalLimitReached=true;fail("外来の印の上限に達したため同期を止めました。消去して作成か加入をやり直してください");}catch(RuntimeException e){fail("同期を保存できません。消去して作成か加入をやり直してください");}});
     }
     private void log(String fixed){runtime.log.accept(fixed);}
@@ -238,7 +238,7 @@ final class LanController implements AutoCloseable {
         busy=true;publish();
         try{action.run();}catch(Unavailable e){message=e.getMessage();if(endpoint==null)releaseGroup();}
         catch(Exception|LinkageError e){fail("処理できません。通信を停止しました");}
-        finally{busy=false;publish();}
+        finally{stopForInvalidStopMarker();busy=false;publish();}
     },discarded);}
     private void fail(String fixed) {
         if(storageStopped||group!=null&&group.storageBlocked)fixed="保存がいっぱい";
@@ -349,6 +349,20 @@ final class LanController implements AutoCloseable {
         } finally {
             draining.set(false);if(inbox.size()!=0&&(persistence==null||persistence.state()!=CorePersistenceCoordinator.State.PERSISTING))scheduleDrain();
         }
+        stopForInvalidStopMarker();
+        publish();
+    }
+    /**
+     * 動いている間の保存や口を開く準備で停止印の破損に気づいたら、起動前の検査と同じ固定文にし、開いている口を閉じる（DTAK-20。04 §4.5）。
+     * <p>
+     * When a save or network preparation while running finds a broken stop marker, use the same fixed text as the startup check and close the open endpoint (DTAK-20, 04 §4.5).
+     */
+    private void stopForInvalidStopMarker(){
+        if(group==null||!group.invalidStopMarker)return;
+        invalidStopMarker=true;storageStopped=true;
+        if(endpoint==null)return;
+        reconnect.stop();
+        try{stopNetwork();}catch(RuntimeException e){log("LAN_STOPPED");}
         publish();
     }
     private void opened(UdpEndpoint next,LanRuntime.Link selected){endpoint=next;bound=selected;established=false;}
@@ -1121,6 +1135,9 @@ final class LanController implements AutoCloseable {
         final AtomicReference<LanGroup> candidate=new AtomicReference<>();
         final AtomicReference<LanRuntime.Pending> staged=new AtomicReference<>();
         volatile boolean fatal;
+        // 仮の保存で版 5 の停止印の破損に気づいたら立てる。失敗のあとに前のグループへ写す（DTAK-20。04 §4.5）。
+        // Set when staging finds a broken version 5 stop marker; copied to the previous group after the failure (DTAK-20, 04 §4.5).
+        volatile boolean invalidStopMarker;
         volatile SessionManager sessions;
         Future<AdminRecords.Record> future;
         JoinOperation(byte[] identity,byte[] handshake,long epoch){this.identity=identity.clone();this.handshake=handshake.clone();this.epoch=epoch;}
@@ -1159,7 +1176,10 @@ final class LanController implements AutoCloseable {
                             if(stopped||epoch!=generation.get())throw new Abandoned();
                             manager=new SessionManager(joined.state(),joined.certificate(),operation.handshake,candidate.groupKey,candidate.keyVersion,clock,runtime.nanos,LanGroup.coreGroupSize());
                             operation.candidate.set(candidate);candidate=null;SessionManager result=manager;operation.sessions=result;manager=null;return result;
-                        }catch(Exception e){if(!(e instanceof Abandoned)&&!rejoin)operation.fatal=true;throw new IllegalStateException("加入結果を保存できません");}
+                        }catch(Exception e){
+                            if(candidate!=null&&candidate.invalidStopMarker)operation.invalidStopMarker=true;
+                            if(!(e instanceof Abandoned)&&!rejoin)operation.fatal=true;throw new IllegalStateException("加入結果を保存できません");
+                        }
                         finally{if(candidate!=null)candidate.close();if(manager!=null)manager.close();}
                     });
                     joiner=null;
@@ -1550,13 +1570,25 @@ final class LanController implements AutoCloseable {
     /** futureとcloseのどちらが先でも、この処理で加入を片付ける。 */
     private void failedJoin(){
         JoinOperation operation=joiningOperation;
-        restoreFailedJoin(operation==null?null:operation.previous,operation==null?null:operation.priorReconnect,false);
+        restoreFailedJoin(operation==null?null:operation.previous,operation==null?null:operation.priorReconnect,false,operation!=null&&operation.invalidStopMarker);
     }
-    private void restoreFailedJoin(LanGroup previous,ReconnectSupervisor prior,boolean clockFailure){
+    private void restoreFailedJoin(LanGroup previous,ReconnectSupervisor prior,boolean clockFailure){restoreFailedJoin(previous,prior,clockFailure,false);}
+    /**
+     * 入り直しの失敗のあと前のグループに戻す。仮の保存で停止印の破損に気づいていたら、前のグループにも止める印を立て、口を開き直さない（DTAK-20。04 §4.5）。
+     * <p>
+     * Return to the previous group after a failed rejoin. If staging found a broken stop marker, set the stop flags on the previous group too and do not reopen the endpoint (DTAK-20, 04 §4.5).
+     *
+     * @param previous 前のグループ。新規の加入なら null。The previous group, or null for a new join.
+     * @param prior 前のつなぎ直しの状態。The previous reconnect state.
+     * @param clockFailure 時計の失敗なら true。True for a clock failure.
+     * @param brokenMarker 停止印の破損に気づいたなら true。True when a broken stop marker was found.
+     */
+    private void restoreFailedJoin(LanGroup previous,ReconnectSupervisor prior,boolean clockFailure,boolean brokenMarker){
         stopNetwork();
         if(previous!=null){
             group=previous;reconnect.restore(prior);
-            if(!certificateExpired)try{openMember();}catch(Exception e){reconnect.stop();releaseGroup();}
+            if(brokenMarker){previous.storageBlocked=true;previous.invalidStopMarker=true;invalidStopMarker=true;storageStopped=true;reconnect.stop();}
+            else if(!certificateExpired)try{openMember();}catch(Exception e){reconnect.stop();releaseGroup();}
         }else releaseGroup();
         if(ready)message=clockFailure?CLOCK:previous!=null&&certificateExpired?EXPIRED:JOIN_FAILED;
         main.accept(()->{if(!stopped)ui.hideSensitive();});

@@ -48,6 +48,46 @@ public class RecoveryControllerTest {
             assertArrayEquals(settings,disk.settings.value);assertFalse(disk.erased);
         }
     }
+    /**
+     * 版 5 で口を開いたあとに印が壊れたら、次の保存で INVALID の固定文を出し、開いている口を閉じる（DTAK-20。04 §4.5）。
+     * <p>
+     * When the marker breaks after a version 5 endpoint opened, the next save shows the INVALID fixed text and closes the open endpoint (DTAK-20, 04 §4.5).
+     */
+    @Test public void legacyMarkerCorruptedWhileRunningShowsInvalidTextAndClosesEndpoint()throws Exception {
+        var wall=new LanAutomaticRenewalTest.Wall();
+        var disk=new LanControllerHarness.Disk(LanControllerHarness.freePort());
+        try(var g=LanGroup.create(disk.port(),LanControllerHarness.CLOCK,new java.security.SecureRandom())){
+            // 版 5 のうちに同期の記録も初期化しておく。初期化がまだだと起動の loadSync が群を保存し、版 6 に移ってしまう。
+            // Initialize the sync record while still at version 5; otherwise the startup loadSync saves the group and moves it to version 6.
+            disk.save(g);disk.loadSync(g);disk.enableSix();
+        }
+        assertEquals(5,java.nio.ByteBuffer.wrap(disk.envelope.open(disk.state.value)).getInt());
+        try(var h=new LanControllerHarness(disk,CotPort.NONE,wall)){
+            var endpoint=h.endpoint();
+            assertNotNull(endpoint);assertEquals(1,h.link.opens);assertTrue(h.ui.last.operationsReady);
+            assertNull(LanBehaviourWiringTest.group(h).management);
+            assertEquals(StopMarker.Status.CLEAR,disk.stopMarker.marker().inspect().status());
+            disk.stopMarker.bytes[0]^=1;
+            disk.stopMarker.bytes[StopMarker.SLOT_BYTES]^=1;
+            assertEquals(StopMarker.Status.INVALID,disk.stopMarker.marker().inspect().status());
+            byte[] invalid=disk.stopMarker.bytes.clone(),state=disk.state.value.clone(),settings=disk.settings.value.clone();
+            int writes=disk.stopMarker.writes;
+            // 管理者の自己更新の保存を起こす。印が壊れているので保存は拒否される。
+            // Trigger the administrator's own renewal save, which the broken marker refuses.
+            wall.now.addAndGet(20L*86_400_000);LanAutomaticRenewalTest.allowReview(h);h.tick();
+            assertNull(h.endpoint());assertNotEquals(UdpEndpoint.CloseReason.RUNNING,endpoint.closeReason());
+            assertNull(LanControllerHarness.field(h.controller,"sync"));
+            assertNull(LanControllerHarness.field(h.controller,"dht"));
+            assertNull(LanControllerHarness.field(h.controller,"recovery"));
+            assertTrue(h.ui.last.text.contains("保存した停止の記録を確かめられません。通信を止めています"));
+            assertFalse(h.ui.last.operationsReady);
+            h.offset.addAndGet(300_000_000_000L);h.tick();h.tick();
+            assertNull(h.endpoint());assertEquals(1,h.link.opens);
+            assertTrue(h.ui.last.text.contains("保存した停止の記録を確かめられません。通信を止めています"));
+            assertEquals(writes,disk.stopMarker.writes);assertArrayEquals(invalid,disk.stopMarker.bytes);
+            assertArrayEquals(state,disk.state.value);assertArrayEquals(settings,disk.settings.value);assertFalse(disk.erased);
+        }
+    }
     @Test public void recoveryCompletionDiscardsQueuedInputBeforeStartingNormalSynchronization()throws Exception {
         try(var h=new LanControllerHarness()){
             h.create();

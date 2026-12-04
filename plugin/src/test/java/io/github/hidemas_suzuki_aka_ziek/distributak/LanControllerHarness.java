@@ -153,7 +153,9 @@ final class LanControllerHarness implements AutoCloseable {
         public void saveSyncEncoded(LanGroup group,SyncState snapshot,byte[] encoded)throws Exception{sync.fail=failSave;syncStorage().saveEncoded(group,snapshot,encoded);}
         public LanRuntime.Pending stage(LanGroup group)throws Exception {
             beforeStage.run();temporary.fail=failStage;
-            var pending=groupStorage().stage(group,temporary,()->temporary.value.clone(),()->temporary.value=null);
+            // 本番の AndroidStateStore と同じく、版 6 を有効にした保存では版 6 の仮の保存を通す。
+            // As in the production AndroidStateStore, staging goes through version 6 storage when it is enabled.
+            var pending=managedStorage().stage(group,temporary,()->temporary.value.clone(),()->temporary.value=null);
             staged++;afterStage.run();return pending;
         }
         public void acceptJoined(Future<?> done,LanRuntime.Pending pending)throws Exception {
