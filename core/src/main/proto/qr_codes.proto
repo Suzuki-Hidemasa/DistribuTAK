@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-only
+syntax = "proto3";
+package distributak.core;
+option java_package = "io.github.hidemas_suzuki_aka_ziek.distributak.core.proto";
+option java_outer_classname = "QrCodeSchema";
+
+// 第14段（04 §5.2）。項目の番号を決めるための定義。秘密を消せるように、核は生成のメッセージを使わず番号で読み書きする。
+// Stage 14 (04 §5.2). This defines the field numbers. The core reads and writes by field number, not through the generated messages, so that secrets can be wiped.
+
+// 管理者の鍵の控え（distributak://admin-key#...）。包まない（答え 30・31）。
+// Administrator key backup (distributak://admin-key#...). It is not wrapped (answers 30 and 31).
+message AdminKeyBackup {
+  bytes administrator_secret_key = 1; // Ed25519 の秘密の鍵 32 バイト / Ed25519 secret key, 32 bytes
+  bytes group_id = 2;                 // グループ ID 32 バイト / Group ID, 32 bytes
+}
+
+// メンバーを探す QR（distributak://peer#...）。署名はない。番地はネットワーク順の IPv4 4 バイトか IPv6 16 バイト。
+// Peer discovery QR code (distributak://peer#...). It is not signed. The address is IPv4 (4 bytes) or IPv6 (16 bytes) in network order.
+message PeerContact {
+  bytes address = 1;
+  uint32 udp_port = 2;
+  bytes handshake_public_key = 3;
+  bytes identity_public_key = 4;
+  bytes group_id = 5;
+}
