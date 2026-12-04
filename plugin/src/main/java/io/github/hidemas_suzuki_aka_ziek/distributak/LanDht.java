@@ -165,6 +165,34 @@ final class LanDht implements DhtLink {
     private final DhtDispatcher dispatcher;
     private final DhtPublisher publisher;
     private final Map<DhtId,Handshake> handshakes=new LinkedHashMap<>();
+    /**
+     * メンバーを探す QR で読んだ相手への試み（04 §5.2）。値には署名がないので手がかりにだけ使い、相手は核の握手と証明書で確かめる。
+     * <p>
+     * Attempts toward peers read from a peer discovery QR code (04 §5.2). The values are unsigned, so they are only hints; the core's handshake and certificate check the peer.
+     */
+    private static final class ContactAttempt {
+        final DhtWire.NodeContact contact;
+        final long began;
+        int next=1;
+
+        ContactAttempt(DhtWire.NodeContact contact,long began) {
+            this.contact=contact;
+            this.began=began;
+        }
+    }
+
+    /**
+     * メンバーを探す QR の試みの結果。
+     * <p>
+     * The result of starting an attempt from a peer discovery QR code.
+     */
+    enum ContactStart {STARTED,REFUSED,UNAVAILABLE}
+
+    /** 同時に試す QR の相手の上限。 / The most QR peers tried at once. */
+    static final int MAX_CONTACTS=8;
+    /** QR の相手をあきらめるまでの時間（最後の 1 通目から 10 秒）。 / Time until a QR peer is given up (10 seconds after the last first message). */
+    static final long CONTACT_GIVE_UP=TRY_OFFSET[TRY_OFFSET.length-1]+10L*SECOND;
+    private final Map<DhtId,ContactAttempt> contacts=new LinkedHashMap<>();
     private final Map<DhtId,DhtWire.NodeContact> known=new LinkedHashMap<>();
     private final Map<DhtId,byte[]> seen=new LinkedHashMap<>();
     private final Map<DhtId,Boolean> volatileMine=new LinkedHashMap<>();
@@ -343,6 +371,7 @@ final class LanDht implements DhtLink {
 
     private void clearMemory() {
         handshakes.clear();
+        contacts.clear();
         known.clear();
         seen.clear();
         volatileMine.clear();
@@ -420,6 +449,7 @@ final class LanDht implements DhtLink {
         publisher.poll(now);
         seedStoredPeer();
         runHandshakes(now);
+        runContacts(now);
         if(cfg.rejoining.getAsBoolean()) {
             return;
         }
@@ -566,6 +596,119 @@ final class LanDht implements DhtLink {
         }
     }
 
+    // ---- メンバーを探す QR（04 §5.2）----
+    /**
+     * メンバーを探す QR で読んだ相手へ握手を始める。番地は今の Wi-Fi の IPv4 の同じサブネットの別の端末だけ（0.0.0.0・ブロードキャスト・
+     * マルチキャスト・ループバック・自分の番地は断る）。自分・失効した相手も断る。核の発見の口（{@code startDiscovered}）を使うので、
+     * 2 通目の証明書の身元と握手の鍵が QR の値と合わなければ、核が相手を表に入れない。新しい信頼は足さない。10 秒・20 秒のあとに 1 通目を送り直す。
+     * <p>
+     * Starts a handshake toward a peer read from a peer discovery QR code. The address must be another device on the same subnet of the current IPv4 Wi-Fi
+     * (0.0.0.0, broadcast, multicast, loopback and its own address are refused). Itself and revoked peers are refused too. It uses the core's discovery entry
+     * ({@code startDiscovered}), so if the identity and handshake key of the certificate in the second message differ from the QR values, the core does not
+     * add the peer. No new trust is added. The first message is sent again after 10 and 20 seconds.
+     *
+     * @param node 相手の番号（身元の公開鍵の BLAKE2s）。The peer id (BLAKE2s of the identity public key).
+     * @param handshakeKey 相手の握手の鍵。The peer's handshake key.
+     * @param ipv4 相手の IPv4 の番地。The peer's IPv4 address.
+     * @param port 相手の UDP の口。The peer's UDP port.
+     * @return 始めたか、断ったか、今は始められないか。Whether it started, was refused, or cannot start now.
+     */
+    ContactStart startContact(byte[] node,byte[] handshakeKey,byte[] ipv4,int port) {
+        if(closed||disabled||!permits(CorePersistenceCoordinator.Operation.RECONNECT)||cfg.pinWaiting.getAsBoolean()||cfg.rejoining.getAsBoolean()) {
+            return ContactStart.UNAVAILABLE;
+        }
+        try {
+            if(node==null||node.length!=32||handshakeKey==null||handshakeKey.length!=32||!network.allows(ipv4,port)) {
+                return ContactStart.REFUSED;
+            }
+            DhtId id=new DhtId(node);
+            if(id.equals(self)||cfg.revoked.test(id)) {
+                return ContactStart.REFUSED;
+            }
+            if(!contacts.containsKey(id)&&contacts.size()>=MAX_CONTACTS) {
+                return ContactStart.UNAVAILABLE;
+            }
+            DhtWire.NodeContact contact=new DhtWire.NodeContact(id,handshakeKey,ipv4,port);
+            wire.start(node.clone(),handshakeKey.clone(),new InetSocketAddress(InetAddress.getByAddress(ipv4),port));
+            remember(id,contact);
+            byte[] stored=cfg.storedPeer.get();
+            if(!(stored!=null&&Arrays.equals(stored,node))&&!volatileMine.containsKey(id)&&volatileMine.size()<LanGroup.MAX_PEERS) {
+                volatileMine.put(id,Boolean.TRUE);
+            }
+            contacts.remove(id);
+            contacts.put(id,new ContactAttempt(contact,nanos.getAsLong()));
+            return ContactStart.STARTED;
+        } catch(SecurityException refused) {
+            return ContactStart.REFUSED;
+        } catch(Exception|LinkageError ownSide) {
+            // 5 秒の間隔・番地の重なり・同時の上限など。文は出さない。
+            // The 5-second interval, an address in use, the concurrency limit and so on. No text is shown.
+            return ContactStart.UNAVAILABLE;
+        }
+    }
+
+    /**
+     * QR の相手の試みがまだ続いているか。
+     * <p>
+     * Whether the attempt toward a QR peer is still going on.
+     *
+     * @param node 相手の番号。The peer id.
+     * @return 続いていれば true。True while it is going on.
+     */
+    boolean contactPending(byte[] node) {
+        return !closed&&!disabled&&node!=null&&node.length==32&&contacts.containsKey(new DhtId(node));
+    }
+
+    /**
+     * QR の相手の試みを進める。セッションができたら、保存した相手と同じく核へ知らせて経路表に入れる（{@link #seedStoredPeer} と同じ手順）。
+     * できないまま時間が過ぎたら、揮発の数から外してあきらめる。
+     * <p>
+     * Advances the attempts toward QR peers. Once a session exists, the core is told and the peer goes into the routing table, as for the stored peer
+     * (the same steps as {@link #seedStoredPeer}). If time runs out without a session, it is removed from the volatile count and given up.
+     */
+    private void runContacts(long now) {
+        List<DhtId> done=new ArrayList<>();
+        for(Map.Entry<DhtId,ContactAttempt> entry:new ArrayList<>(contacts.entrySet())) {
+            DhtId peer=entry.getKey();
+            ContactAttempt attempt=entry.getValue();
+            byte[] session=wire.sessionId(peer.bytes());
+            if(session!=null) {
+                sessionSeen(peer,session);
+                if(!node.routing().contains(peer)) {
+                    AuthenticatedPeer authenticated=wire.authenticated(peer.bytes(),session);
+                    if(authenticated!=null) {
+                        node.observe(authenticated);
+                    }
+                }
+                done.add(peer);
+                continue;
+            }
+            if(attempt.next<TRY_OFFSET.length) {
+                if(reached(now,attempt.began+TRY_OFFSET[attempt.next])) {
+                    attempt.next++;
+                    DhtWire.NodeContact c=attempt.contact;
+                    try {
+                        wire.start(c.node().bytes(),c.handshakeKey(),new InetSocketAddress(InetAddress.getByAddress(c.ipv4()),c.port()));
+                    } catch(SecurityException refused) {
+                        volatileMine.remove(peer);
+                        done.add(peer);
+                    } catch(Exception ownSide) {
+                        // 次の試みか、あきらめる時刻まで待つ。
+                        // Wait for the next attempt or the give-up time.
+                    }
+                }
+                continue;
+            }
+            if(reached(now,attempt.began+CONTACT_GIVE_UP)) {
+                volatileMine.remove(peer);
+                done.add(peer);
+            }
+        }
+        for(DhtId id:done) {
+            contacts.remove(id);
+        }
+    }
+
     /**
      * 核へ知らせた相手のセッションが作り直されていたら（同じ相手・新しい番号。2 分ごとの needsRehandshake）、新しい番号を核へ知らせる（DTAK-16）。
      * 知らせないと核は古い番号で送り、UdpEndpoint.sendIfSession に断られる。揮発の相手は両側が止まる。
@@ -703,6 +846,7 @@ final class LanDht implements DhtLink {
             volatileMine.remove(id);
             seen.remove(id);
             handshakes.remove(id);
+            contacts.remove(id);
             dispatcher.volatilePeerForgotten(peer);
         } catch(RuntimeException|LinkageError e) {
             fault();

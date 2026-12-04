@@ -79,6 +79,20 @@ final class QrCamera<T> implements AutoCloseable {
     static QrCamera<AdminKeyBackup> backups(Context context,TextureView preview,Consumer<AdminKeyBackup> found,Consumer<String> status){
         return new QrCamera<>(context,preview,InvitationQr::parseBackup,found,AdminKeyBackup::close,"控えを読み取れません。QRを画面の中央に合わせてください",status);
     }
+    /**
+     * メンバーを探す QR を読むカメラ（04 §5.2）。画像のファイルからは読まない。秘密は入らないので、捨てるときに消すものはない。
+     * <p>
+     * A camera that reads peer discovery QR codes (04 §5.2). It does not read image files. They hold no secret, so nothing needs wiping when discarded.
+     *
+     * @param context 画面の文脈。The screen context.
+     * @param preview 映像の表示。The preview view.
+     * @param found 読んだ値を受ける口。Receives the values read.
+     * @param status 状態の文を受ける口。Receives status texts.
+     * @return カメラ。The camera.
+     */
+    static QrCamera<PeerContact> peers(Context context,TextureView preview,Consumer<PeerContact> found,Consumer<String> status){
+        return new QrCamera<>(context,preview,InvitationQr::parsePeer,found,value->{},"メンバーの QR を読み取れません。QRを画面の中央に合わせてください",status);
+    }
     private QrCamera(Context context,TextureView preview,InvitationQr.Parser<T> parser,Consumer<T> found,Consumer<T> discard,String unreadable,Consumer<String> status) {
         this.context=context;this.preview=preview;this.found=found;this.status=status;
         this.parser=parser;this.discard=discard;this.unreadable=unreadable;

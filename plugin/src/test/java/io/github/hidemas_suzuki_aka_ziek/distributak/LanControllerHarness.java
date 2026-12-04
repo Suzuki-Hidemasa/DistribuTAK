@@ -46,7 +46,11 @@ final class LanControllerHarness implements AutoCloseable {
         // Pixels of the administrator key backup QR code (04 §8.1).
         byte[] backupPixels;int backups;
         public void adminBackupQr(byte[] image){backups++;sensitive=true;Crypto.wipe(backupPixels);backupPixels=image.clone();Crypto.wipe(image);}
-        public void hideSensitive(){hides++;epoch++;sensitive=false;Crypto.wipe(pixels);pixels=null;Crypto.wipe(backupPixels);backupPixels=null;if(failHide)throw new IllegalStateException("private cleanup detail");}
+        // メンバーを探す QR の画素（04 §5.2）。
+        // Pixels of the peer discovery QR code (04 §5.2).
+        byte[] peerPixels;int peers;
+        public void peerQr(byte[] image){peers++;Crypto.wipe(peerPixels);peerPixels=image.clone();Crypto.wipe(image);}
+        public void hideSensitive(){hides++;epoch++;sensitive=false;Crypto.wipe(pixels);pixels=null;Crypto.wipe(backupPixels);backupPixels=null;Crypto.wipe(peerPixels);peerPixels=null;if(failHide)throw new IllegalStateException("private cleanup detail");}
         public long screenEpoch(){return epoch;}
         public boolean foreground(){return front;}
         void hide(){front=false;hideSensitive();}

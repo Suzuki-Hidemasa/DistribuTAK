@@ -39,6 +39,14 @@ final class LanController implements AutoCloseable {
          * @param pixels QR の画素。The QR pixels.
          */
         default void adminBackupQr(byte[] pixels){Crypto.wipe(pixels);}
+        /**
+         * メンバーを探す QR を出す（04 §5.2）。秘密は入らないので 60 秒では消さない。画素は受け取った側が消す。
+         * <p>
+         * Shows the peer discovery QR code (04 §5.2). It holds no secret, so it is not cleared after 60 seconds. The receiver wipes the pixels.
+         *
+         * @param pixels QR の画素。The QR pixels.
+         */
+        default void peerQr(byte[] pixels){Crypto.wipe(pixels);}
     }
     static final class Ticket {
         final long screen,network,revision;final LanRuntime.Link link;
@@ -62,6 +70,9 @@ final class LanController implements AutoCloseable {
         // 段階 2 へ進むを押せるか（04 §8.1）。
         // Whether "proceed to stage 2" can be pressed (04 §8.1).
         boolean stageTwo;
+        // メンバーを探す QR を出す・読むを押せるか（メンバーで、通信と DHT が動いているとき。04 §5.2）。
+        // Whether the peer discovery QR code can be shown or read (a member with the endpoint and the DHT running, 04 §5.2).
+        boolean peer;
         /** 画面の「DHTを探し直す」ボタンを押せるか（DHT が動いているとき）。 */
         final boolean dht;
         Status(String text,boolean ready,boolean wifi,boolean member,boolean admin,boolean busy,boolean running,boolean erased,boolean erasing,int port,boolean rejoin,boolean reinvite){
@@ -908,6 +919,88 @@ final class LanController implements AutoCloseable {
             if(shown)enqueue(()->{if(epoch==generation.get()){message="管理者の鍵の控えを表示しました。60秒で消えます";publish();}});
         });
     });}
+    // メンバーを探す QR の固定文（04 §5.2）。番地・鍵・識別子は文に入れない。
+    // Fixed texts for the peer discovery QR code (04 §5.2). Addresses, keys and identifiers are never put in the texts.
+    static final String PEER_QR_SHOWN="メンバーを探す QR を表示しました";
+    static final String PEER_QR_UNAVAILABLE="メンバーを探す QR を出せません。Wi-Fi につないで、通信を始めてください";
+    static final String PEER_STARTED="メンバーの QR の相手と握手しています";
+    static final String PEER_CONNECTED="メンバーの QR の相手とつながりました";
+    static final String PEER_FAILED="メンバーの QR の相手とつながりませんでした";
+    static final String PEER_ALREADY="メンバーの QR の相手とは、すでにつながっています";
+    static final String PEER_REFUSED="この QR ではメンバーを探せません";
+    static final String PEER_UNAVAILABLE="今はメンバーを探せません。しばらくしてから、もう一度読んでください";
+    // QR で握手を始めた相手と、そのときの DHT。結果を一度だけ文に出す。
+    // The peer whose handshake was started from a QR code, and the DHT at that time. The result is shown once.
+    private byte[] peerTarget;
+    private LanDht peerDht;
+    /**
+     * メンバーを探す QR を出す（04 §5.2）。中身は今の Wi-Fi の番地・UDP の口・握手の鍵・身元の公開鍵・グループ ID で、署名はない。
+     * Wi-Fi の番地が無いときや通信が止まっているときは出さずに固定文を出す。文字列はこのメソッドの中だけで使い、画素だけを渡す。
+     * <p>
+     * Shows the peer discovery QR code (04 §5.2). It holds the current Wi-Fi address, the UDP port, the handshake key, the identity public key and the group ID, with no signature.
+     * Without a Wi-Fi address, or while the endpoint is stopped, it shows a fixed text instead. The string is used only inside this method, and only the pixels are handed on.
+     *
+     * @param ticket 押した画面の札。The ticket of the screen that was pressed.
+     * @param imageSide 画像の一辺。The side of the image.
+     */
+    void showPeerQr(Ticket ticket,int imageSide){submit(()->{
+        requireTicket(ticket);requireReady();requireGroup();
+        LanRuntime.Link selected=selection();
+        if(selected==null||group==null||endpoint==null||bound==null||!bound.same(selected))throw new Unavailable(PEER_QR_UNAVAILABLE);
+        byte[] pixels;
+        // 身元と握手の鍵は、相手が握手で確かめる自分の証明書の値を使う（項目 0 が身元、1 が握手の鍵）。
+        // The identity and handshake keys come from this device's certificate, which the peer checks in the handshake (field 0 is the identity, 1 the handshake key).
+        try{pixels=InvitationQr.encodeText(new PeerContact(bound.address().getAddress(),store.port(),group.certificate.field(1),
+                group.certificate.field(0),group.groupId).encode(),imageSide);}
+        catch(IllegalArgumentException|com.google.zxing.WriterException refused){throw new Unavailable(PEER_QR_UNAVAILABLE);}
+        long epoch=generation.get();
+        main.accept(()->{
+            boolean shown=false;
+            try{
+                if(stopped||epoch!=generation.get()||!accepts(ticket))return;
+                ui.peerQr(pixels);shown=true;log("LAN_PEER_QR_SHOWN");
+            }finally{Crypto.wipe(pixels);}
+            if(shown)enqueue(()->{if(epoch==generation.get()){message=PEER_QR_SHOWN;publish();}});
+        });
+    });}
+    /**
+     * カメラで読んだメンバーを探す QR の相手へ握手を始める（04 §5.2）。値は手がかりにだけ使う。グループ ID が違うもの・IPv4 でないもの・
+     * 同じサブネットの別の端末でない番地・自分・失効した相手は、何も送らずに断る。相手は核の握手と証明書で確かめ、証明書の身元と握手の鍵が
+     * QR の値と違えば核が表に入れない。読んだ相手は揮発の相手で、保存した相手は変えない。
+     * <p>
+     * Starts a handshake toward the peer of a peer discovery QR code read by the camera (04 §5.2). The values are used only as hints. A different group ID,
+     * a non-IPv4 address, an address that is not another device on the same subnet, itself and revoked peers are refused without sending anything.
+     * The core's handshake and certificate check the peer; if the certificate's identity or handshake key differs from the QR values, the core does not add it.
+     * The peer read is a volatile peer, and the stored peer is unchanged.
+     *
+     * @param contact 読んだ値。The values read.
+     * @param ticket 読んだ画面の札。The ticket of the screen that read it.
+     */
+    void findPeer(PeerContact contact,Ticket ticket){submit(()->{
+        requireTicket(ticket);requireReady();requireWifi();requireGroup();
+        if(group==null||endpoint==null||dht==null||!dht.active())throw new Unavailable(PEER_UNAVAILABLE);
+        byte[] groupId=contact.groupId(),address=contact.address(),identity=contact.identityPublicKey(),handshake=contact.handshakePublicKey(),id=null;
+        try{
+            if(!Crypto.equal(groupId,group.groupId)||address.length!=4){log("LAN_PEER_QR_REFUSED");throw new Unavailable(PEER_REFUSED);}
+            id=Crypto.blake2s(identity);
+            if(endpoint.isEstablished(id)){message=PEER_ALREADY;return;}
+            // 核や DHT が配列を持ち続けることがあるので、写しを渡す（このあと元を消すため）。
+            // The core or the DHT may keep the arrays, so pass copies (the originals are wiped below).
+            LanDht.ContactStart started=dht.startContact(id.clone(),handshake.clone(),address.clone(),contact.udpPort());
+            if(started==LanDht.ContactStart.REFUSED){log("LAN_PEER_QR_REFUSED");throw new Unavailable(PEER_REFUSED);}
+            if(started!=LanDht.ContactStart.STARTED)throw new Unavailable(PEER_UNAVAILABLE);
+            Crypto.wipe(peerTarget);peerTarget=id.clone();peerDht=dht;
+            message=PEER_STARTED;log("LAN_PEER_QR_STARTED");
+        }finally{Crypto.wipe(id);Crypto.wipe(groupId);Crypto.wipe(address);Crypto.wipe(identity);Crypto.wipe(handshake);}
+    });}
+    /** QR で始めた握手の結果を一度だけ文に出す。DHT が変わったら黙って忘れる。 / Shows the result of a QR-started handshake once; forgets it silently if the DHT changed. */
+    private void pollPeerContact(){
+        if(peerTarget==null)return;
+        if(endpoint==null||dht==null||dht!=peerDht){forgetPeerTarget();return;}
+        if(endpoint.isEstablished(peerTarget)){message=PEER_CONNECTED;log("LAN_PEER_QR_CONNECTED");forgetPeerTarget();}
+        else if(!dht.contactPending(peerTarget)){message=PEER_FAILED;log("LAN_PEER_QR_FAILED");forgetPeerTarget();}
+    }
+    private void forgetPeerTarget(){Crypto.wipe(peerTarget);peerTarget=null;peerDht=null;}
     private GroupAdministration administration(){
         boolean legacyMember=group.certificate.format()==1&&!group.state.administrators().hasAdminBindings()
                 &&group.state.administrators().entries().size()==1&&!group.isAdministrator()&&group.peerCertificate!=null;
@@ -1737,6 +1830,7 @@ final class LanController implements AutoCloseable {
             }
         }
         if(dht!=null)dht.step();
+        pollPeerContact();
         if(refreshManagement){refreshManagement=false;if(dht!=null){dht.close();dht=null;}startDht(endpoint,managedSessions,bound,generation.get());}
         if(committedNotApplied){stopNetwork();publish();return;}
         // OFFER_WAIT は核の所持証明の保留と同じ期限で取り消す。再送・取消用の通信はしない（04 §4.5）。
@@ -2068,6 +2162,7 @@ final class LanController implements AutoCloseable {
         status.backup=member&&administrator;
         status.restore=member&&!status.managementAdmin&&endpoint!=null&&dhtOn;
         status.stageTwo=stageTwoReady()&&endpoint!=null&&dhtOn;
+        status.peer=member&&endpoint!=null&&dhtOn;
         main.accept(()->{if(!stopped)ui.render(status);});
     }
     @Override public synchronized void close(){

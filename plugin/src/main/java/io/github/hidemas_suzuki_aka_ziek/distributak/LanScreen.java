@@ -23,7 +23,7 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
     private final TextView state;
     private final Button create,scan,invite,reinvite,connect,send,stop,portButton,erase,dhtRescan,removeUnknown;
     private final Button fenceTest,fenceOnlyTest,fenceBroadcastTest,fenceServersTest,fenceAnyTest,fenceTakServerTest;
-    private final Button rotateKey,namePeer,adminBackup,readBackup,stageTwo;
+    private final Button rotateKey,namePeer,adminBackup,readBackup,stageTwo,showPeer,readPeer;
     private final Button requestAdmin,approveAdmin,offerAdmin,removeAdmin,revokeMember,renamePeer;
     private EditText labelInput;
     private final EditText port;
@@ -32,9 +32,10 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
     private ImageView qrView;
     private Bitmap bitmap;
     private QrCamera<?> camera;
-    // 権限を待つ間、読むのが控えかどうかを覚える。
-    // Remember, while waiting for permission, whether a backup is being read.
-    private boolean scanBackup;
+    // 読む QR の種類（招待・控え・メンバーを探す QR）。権限を待つ間も覚える。
+    // The kind of QR code being read (invitation, backup or peer discovery). It is kept while waiting for permission.
+    private static final int SCAN_INVITATION=0,SCAN_BACKUP=1,SCAN_PEER=2;
+    private int scanKind;
     private SensitivePanel panel;
     private final View.OnLayoutChangeListener windowLayout=(view,l,t,r,b,ol,ot,or,ob)->runMain(()->{if(panel!=null)panel.fit();});
     private boolean closed,permissionPending,visible=true;
@@ -63,7 +64,7 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
         };root.setOrientation(LinearLayout.VERTICAL);
         int padding=(int)(12*context.getResources().getDisplayMetrics().density);root.setPadding(padding,padding,padding,padding);
         state=new TextView(context);root.addView(state);
-        create=button("グループを作る",()->controller.create());scan=button("招待を読む",()->requestScan(false));
+        create=button("グループを作る",()->controller.create());scan=button("招待を読む",()->requestScan(SCAN_INVITATION));
         invite=button("招待QRを出す",()->{hideSensitive();controller.showInvitation(controller.ticket(),Math.min(1024,mediaEdge()));});connect=button("接続する",()->controller.connect());
         reinvite=button("相手を入り直させる",()->{hideSensitive();controller.showRejoinInvitation(controller.ticket(),Math.min(1024,mediaEdge()));});
         send=button("試験DATAを1回送る",()->controller.sendTest());stop=button("通信を止める",()->controller.disconnect());
@@ -73,11 +74,15 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
         namePeer=button("呼び名を付ける",()->controller.namePeer(controller.ticket()));
         // 控えはカメラだけで読む。戻せるのはすでにメンバーの端末だけ（04 §8.1）。
         // The backup is read only with the camera. Only a device that is already a member can restore (04 §8.1).
-        readBackup=button("管理者の鍵の控えを読む",()->requestScan(true));
+        readBackup=button("管理者の鍵の控えを読む",()->requestScan(SCAN_BACKUP));
         stageTwo=button("段階 2 へ進む",()->controller.beginStageTwo(controller.ticket()));
         // 管理者の鍵の控えは、はっきり押したときだけ出す（04 §8.1）。
         // The administrator key backup is shown only on an explicit press (04 §8.1).
         adminBackup=button("管理者の鍵の控えを出す",()->{hideSensitive();controller.showAdminBackup(controller.ticket(),Math.min(1024,mediaEdge()));});
+        // メンバーを探す QR は、メンバーも管理者も出せて読める。読むのはカメラだけ（04 §5.2）。
+        // Both members and administrators can show and read the peer discovery QR code. It is read only with the camera (04 §5.2).
+        showPeer=button("メンバーを探す QR を出す",()->{hideSensitive();controller.showPeerQr(controller.ticket(),Math.min(1024,mediaEdge()));});
+        readPeer=button("メンバーを探す QR を読む",()->requestScan(SCAN_PEER));
         renamePeer=button("呼び名を変える",()->controller.chooseManagement(controller.ticket(),LanController.ManagementAction.RENAME));
         requestAdmin=button("管理者の権限をリクエスト",()->controller.requestAdministration(controller.ticket()));
         approveAdmin=button("認める",()->controller.chooseManagement(controller.ticket(),LanController.ManagementAction.APPROVE));
@@ -124,6 +129,7 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
         boolean management=usable&&status.wifi&&status.running&&status.managementAdmin;
         adminBackup.setEnabled(usable&&status.backup);
         readBackup.setEnabled(usable&&status.wifi&&status.restore);
+        showPeer.setEnabled(usable&&status.wifi&&status.peer);readPeer.setEnabled(usable&&status.wifi&&status.peer);
         stageTwo.setVisibility(status.stageTwo?View.VISIBLE:View.GONE);stageTwo.setEnabled(usable&&status.wifi&&status.stageTwo);
         rotateKey.setEnabled(management);namePeer.setEnabled(management);renamePeer.setEnabled(management);
         approveAdmin.setEnabled(management);offerAdmin.setEnabled(management);removeAdmin.setEnabled(management);revokeMember.setEnabled(management);
@@ -242,7 +248,12 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
             +"・画面を写したときは、写した画像がAndroidのギャラリーと写真のクラウドのバックアップに残ることがあります。パスワードの管理アプリに添付したら、端末とクラウドの両方から消してください。\n"
             +"・QRを別のアプリで読み取って、その文字列をパスワードの管理アプリに貼り付けたときは、文字列がクリップボードに残ることがあります。貼り付けたあと、クリップボードを消してください。";
     @Override public void adminBackupQr(byte[] pixels) {showQr(BACKUP_NOTICE,pixels);}
-    private void showQr(String title,byte[] pixels) {
+    // メンバーを探す QR の文（04 §5.2）。秘密は入らないので 60 秒では消さない。閉じる・隠れる・Wi-Fi が切れるでは消す。
+    // Text for the peer discovery QR code (04 §5.2). It holds no secret, so it is not cleared after 60 seconds; it is cleared on close, hide or Wi-Fi loss.
+    static final String PEER_NOTICE="メンバーを探す QR。同じグループのメンバーに読んでもらってください。";
+    @Override public void peerQr(byte[] pixels) {showQr(PEER_NOTICE,pixels,false);}
+    private void showQr(String title,byte[] pixels) {showQr(title,pixels,true);}
+    private void showQr(String title,byte[] pixels,boolean expires) {
         try {
             clearSensitive();if(!foreground())return;
             panel=new SensitivePanel(title);
@@ -256,14 +267,14 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
             qrView=new ImageView(context);var drawable=new BitmapDrawable(context.getResources(),bitmap);drawable.setFilterBitmap(false);drawable.setAntiAlias(false);drawable.setDither(false);
             qrView.setScaleType(ImageView.ScaleType.FIT_CENTER);qrView.setImageDrawable(drawable);
             panel.media.addView(qrView,new FrameLayout.LayoutParams(-1,-1));showPanel();long epoch=sensitiveGeneration;
-            laterMain(()->{if(epoch==sensitiveGeneration)hideSensitive();},60_000);
+            if(expires)laterMain(()->{if(epoch==sensitiveGeneration)hideSensitive();},60_000);
         }finally{Crypto.wipe(pixels);}
     }
-    private void requestScan(boolean backup) {
-        hideSensitive();scanBackup=backup;
+    private void requestScan(int kind) {
+        hideSensitive();scanKind=kind;
         if(activity==null){Toast.makeText(context,"ATAKの画面を取得できません",Toast.LENGTH_SHORT).show();return;}
         LanController.Ticket ticket=controller.ticket();if(!controller.accepts(ticket))return;
-        if(context.checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED){startCamera(ticket,backup);return;}
+        if(context.checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED){startCamera(ticket,kind);return;}
         try {
             var info=context.getPackageManager().getPackageInfo(context.getPackageName(),PackageManager.GET_PERMISSIONS);
             if(info.requestedPermissions==null||!Arrays.asList(info.requestedPermissions).contains(Manifest.permission.CAMERA)) {
@@ -277,17 +288,22 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
     private void checkPermission() {
         if(closed||!permissionPending)return;permissionPending=false;
         var ticket=permissionTicket;permissionTicket=null;
-        if(context.checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)startCamera(ticket,scanBackup);
+        if(context.checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)startCamera(ticket,scanKind);
         else Toast.makeText(context,"カメラの許可が必要です。許可してからもう一度押してください",Toast.LENGTH_LONG).show();
     }
-    private void startCamera(LanController.Ticket ticket,boolean backup) {
+    private void startCamera(LanController.Ticket ticket,int kind) {
         if(!controller.accepts(ticket)||last==null||!last.wifi)return;clearSensitive();
-        panel=new SensitivePanel(backup?"管理者の鍵の控えのQRをカメラで読み取ります。画像は保存しません。":"招待QRをカメラで読み取ります。画像は保存しません。");
+        panel=new SensitivePanel(kind==SCAN_BACKUP?"管理者の鍵の控えのQRをカメラで読み取ります。画像は保存しません。"
+                :kind==SCAN_PEER?"メンバーを探す QR をカメラで読み取ります。画像は保存しません。":"招待QRをカメラで読み取ります。画像は保存しません。");
         TextView note=new TextView(context);panel.controls.addView(note);
         TextureView preview=new TextureView(context);panel.media.addView(preview,new FrameLayout.LayoutParams(-1,-1));
         showPanel();long epoch=sensitiveGeneration;
         java.util.function.Consumer<String> status=text->postMain(()->{if(!closed&&epoch==sensitiveGeneration)note.setText(text);});
-        if(backup)camera=QrCamera.backups(context,preview,value->postMain(()->{
+        if(kind==SCAN_PEER)camera=QrCamera.peers(context,preview,value->postMain(()->{
+            if(epoch!=sensitiveGeneration||!controller.accepts(ticket))return;
+            clearSensitive();controller.findPeer(value,ticket);
+        }),status);
+        else if(kind==SCAN_BACKUP)camera=QrCamera.backups(context,preview,value->postMain(()->{
             try{
                 if(epoch!=sensitiveGeneration||!controller.accepts(ticket)){value.close();return;}
                 clearSensitive();controller.restoreAdministrator(value,ticket);
