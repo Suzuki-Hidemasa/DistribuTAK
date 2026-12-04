@@ -30,6 +30,7 @@ public class ManagedDhtWiringTest {
             c.management=left?xa:xb;
             c.wire=new LanDht.Wire(){
                 public byte[] sessionId(byte[] peer){return s.sessionId(peer);}
+                public List<byte[]> sessionIds(List<byte[]> peers){return s.sessionIds(peers);}
                 public AuthenticatedPeer authenticated(byte[] peer,byte[] session){var v=s.verifiedSession(peer);return v!=null&&Crypto.equal(v.sessionId(),session)?AuthenticatedPeer.fromVerifiedSession(v):null;}
                 public boolean send(byte[] peer,byte[] session,byte[] plain){frames.add(new Frame(left,plain.clone()));return true;}
                 public boolean release(byte[] peer){return false;}

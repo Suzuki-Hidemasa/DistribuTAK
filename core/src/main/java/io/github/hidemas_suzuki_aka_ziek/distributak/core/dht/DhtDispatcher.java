@@ -983,9 +983,10 @@ public final class DhtDispatcher implements DhtTransport {
         long now=tickStarted();
         Started s=started.get(peer);
         // どちらが始めたかは、started（自分が握手を始めた相手の覚え）と candidates().attemptFor(peer)（動いている試み）の両方で見分ける。
+        // Who started it is told by both started (the peers whose handshake we started) and candidates().attemptFor(peer) (the running attempt).
         // 両方あれば自分が始めた握手が通った。試みがなくなっていれば、相手からつなぎ直してきたものとして覚えから外す。
-        // ただし、核が前のセッションを覚えていて番号だけが違うとき（2 分ごとの作り直し。DTAK-16）は外さない。
         // If both exist, the handshake we started succeeded. If the attempt is gone, treat it as the peer reconnecting and drop it.
+        // ただし、核が前のセッションを覚えていて番号だけが違うとき（2 分ごとの作り直し。DTAK-16）は外さない。
         // But keep it when the core still holds an earlier session and only the id differs (the 2-minute renewal; DTAK-16).
         if(s!=null) {
             Optional<DhtCandidates.Attempt> attempt=node.candidates().attemptFor(peer);
@@ -993,7 +994,7 @@ public final class DhtDispatcher implements DhtTransport {
                 // 自分が始めた握手が通った。探りの結果が出るまで試みは閉じない。
                 node.candidates().answered(attempt.get());
                 s.sessionSeen=true;s.lastActive=now;
-            } else if(!s.sessionSeen||attempt.isEmpty()&&!isRenewal(peer,sessionId)) {
+            } else if(!s.sessionSeen||(attempt.isEmpty()&&!isRenewal(peer,sessionId))) {
                 // 試みが動いていないのにセッションが始まった＝相手からつなぎ直してきた。自分が始めた相手の覚えから外す。
                 // DTAK-16: ただし自分が始めた相手のセッションの作り直し（2 分ごと。どちらの側が握手を始めてもよい）は、ここに来ない。
                 // 枠は途切れていない（途切れたら volatilePeerForgotten で覚えから外れている）ので、自分が始めた相手のまま残す。

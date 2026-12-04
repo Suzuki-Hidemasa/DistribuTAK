@@ -65,9 +65,11 @@ final class LanDht implements DhtLink {
     /** 周期・開始のばらつきの上限（5 分）。 */
     static final int JITTER_MILLIS=5*60*1000;
     /**
-     * 核へ番号を知らせた相手の覚えの上限。相手の枠（LanGroup.MAX_PEERS）と同じにし、生きている相手を押し出さない（DTAK-16）。
+     * 核へ番号を知らせた相手の覚えの上限。相手の枠（LanGroup.MAX_PEERS。生きた相手の最大＝揮発 255＋保存 1）と同じ（DTAK-16）。
+     * 余りはないが、あふれたときは今セッションの無い項目から先に落とす（evictSeen）ので、生きた相手は押し出さない。
      * <p>
-     * Cap on the peers whose id was told to the core. Same as the peer slots (LanGroup.MAX_PEERS) so a live peer is never evicted (DTAK-16).
+     * Cap on the peers whose id was told to the core. Same as the peer slots (LanGroup.MAX_PEERS; the most live peers = 255 volatile + 1 stored) (DTAK-16).
+     * There is no spare room, but on overflow an entry without a session now is dropped first (evictSeen), so a live peer is not evicted.
      */
     static final int MAX_SEEN=LanGroup.MAX_PEERS;
     static final int MAX_KNOWN=256;
@@ -82,6 +84,15 @@ final class LanDht implements DhtLink {
     interface Wire {
         /** 今のセッション番号。なければ null。 */
         byte[] sessionId(byte[] peer);
+
+        /**
+         * 複数の相手の今のセッション番号を、セッションの管理側の 1 回の検査（refresh）でまとめて返す（DTAK-16）。
+         * 並びは peers と同じ順で、無い相手は null。番号だけを返し、鍵は返さない。
+         * <p>
+         * Returns the current session ids of several peers with a single check (refresh) on the session manager side (DTAK-16).
+         * The list is in the same order as peers, with null for a peer without a session. Only ids are returned, never keys.
+         */
+        List<byte[]> sessionIds(List<byte[]> peers);
 
         /** その相手・そのセッションが今も確立しているときだけ、認証済みの相手を返す。 */
         AuthenticatedPeer authenticated(byte[] peer,byte[] session);
@@ -559,18 +570,42 @@ final class LanDht implements DhtLink {
      * 核へ知らせた相手のセッションが作り直されていたら（同じ相手・新しい番号。2 分ごとの needsRehandshake）、新しい番号を核へ知らせる（DTAK-16）。
      * 知らせないと核は古い番号で送り、UdpEndpoint.sendIfSession に断られる。揮発の相手は両側が止まる。
      * セッションが無くなった相手には何もしない（片付けは peerForgotten）。新しい相手は増やさない。
+     * 端点へは全員ぶんを 1 回でまとめて尋ねる（Wire.sessionIds。SessionManager.refresh は 1 秒に 1 回だけ）。
      * <p>
      * If the session of a peer already told to the core was renewed (same peer, new id; the 2-minute needsRehandshake), tell the core the new id (DTAK-16).
      * Otherwise the core sends with the old id and UdpEndpoint.sendIfSession refuses it; for a volatile peer both sides stall.
      * Nothing is done for a peer whose session is gone (peerForgotten cleans it up). No new peer is added.
+     * The endpoint is asked about all of them at once (Wire.sessionIds; SessionManager.refresh runs only once per second).
      */
     private void followRenewals() {
-        for(DhtId id:new ArrayList<>(seen.keySet())) {
-            byte[] current=wire.sessionId(id.bytes());
-            if(current!=null&&!Arrays.equals(current,seen.get(id))) {
-                sessionSeen(id,current);
+        if(seen.isEmpty()) {
+            return;
+        }
+        List<DhtId> ids=new ArrayList<>(seen.keySet());
+        List<byte[]> current=currentSessions(ids);
+        for(int i=0;i<ids.size();i++) {
+            byte[] now=current.get(i);
+            if(now!=null&&!Arrays.equals(now,seen.get(ids.get(i)))) {
+                sessionSeen(ids.get(i),now);
             }
         }
+    }
+
+    /**
+     * 相手ごとの今のセッション番号を、端点へ 1 回で尋ねる。並びは ids と同じ順で、無い相手は null。
+     * <p>
+     * Asks the endpoint once for each peer's current session id. Same order as ids, with null for a peer without a session.
+     */
+    private List<byte[]> currentSessions(List<DhtId> ids) {
+        List<byte[]> raw=new ArrayList<>(ids.size());
+        for(DhtId id:ids) {
+            raw.add(id.bytes());
+        }
+        List<byte[]> current=wire.sessionIds(raw);
+        if(current==null||current.size()!=ids.size()) {
+            throw new IllegalStateException("Session id list mismatch");
+        }
+        return current;
     }
 
     private void sessionSeen(DhtId peer,byte[] session) {
@@ -580,12 +615,33 @@ final class LanDht implements DhtLink {
         }
         seen.remove(peer);
         seen.put(peer,session.clone());
-        while(seen.size()>MAX_SEEN) {
-            Iterator<DhtId> oldest=seen.keySet().iterator();
-            oldest.next();
-            oldest.remove();
+        if(seen.size()>MAX_SEEN) {
+            evictSeen(peer);
         }
         dispatcher.sessionStarted(peer.bytes(),session);
+    }
+
+    /**
+     * seen があふれたとき、1 件を落とす。今セッションの無い項目（peerForgotten を待つ古い項目など）のうち最も古いものを先に落とし、
+     * 無いときだけ最も古い項目を落とす。生きた相手は最大 MAX_PEERS（揮発 255＋保存 1）なので、あふれたときは必ずセッションの無い項目がある（DTAK-16）。
+     * 足したばかりの相手は落とさない。端点への問い合わせはあふれたときの 1 回だけ。
+     * <p>
+     * When seen overflows, drop one entry. The oldest entry that has no session now (such as an old entry waiting for peerForgotten) goes first;
+     * only if there is none, the oldest entry goes. Live peers are at most MAX_PEERS (255 volatile + 1 stored), so an overflow always has an entry
+     * without a session (DTAK-16). The peer just added is never dropped. The endpoint is asked only once, on overflow.
+     */
+    private void evictSeen(DhtId added) {
+        List<DhtId> ids=new ArrayList<>(seen.keySet());
+        ids.remove(added);
+        List<byte[]> current=currentSessions(ids);
+        DhtId victim=ids.get(0);
+        for(int i=0;i<ids.size();i++) {
+            if(current.get(i)==null) {
+                victim=ids.get(i);
+                break;
+            }
+        }
+        seen.remove(victim);
     }
 
     // ---- 受信・相手が消えた ----
@@ -852,6 +908,10 @@ final class LanDht implements DhtLink {
 
         @Override public byte[] sessionId(byte[] peer) {
             return endpoint.sessionId(peer);
+        }
+
+        @Override public List<byte[]> sessionIds(List<byte[]> peers) {
+            return endpoint.sessionIds(peers);
         }
 
         @Override public AuthenticatedPeer authenticated(byte[] peer,byte[] session) {

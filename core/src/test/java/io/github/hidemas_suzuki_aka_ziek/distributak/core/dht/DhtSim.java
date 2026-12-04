@@ -30,6 +30,17 @@ import java.util.Set;
  * ・満杯の端末は握手を受けても誰も追い出さず、返事もしない（答え 186 の 5）。始めた側は核の既定どおり 90 秒で失敗。
  * ・手放すのは手放した側だけが閉じる。閉じた知らせは送らない。相手は枠を持ったまま（核の仕組みが閉じるまで）。
  * ・r19 相当（DHT を持たない端末）は保存した相手の握手にだけ答え、DHT の線は黙って捨てる（答え 158 の 4）。
+ * <p>
+ * Stage 12: a simulation of the group DHT (on the PC only; no radio is used).
+ * It connects the real core (DhtNode, DhtDispatcher, DhtPublisher, DhtResponder, DiscoveryStore) with a virtual clock and queues.
+ * The simulation stands in for the radio, the handshake crypto and LanGroup (a handshake only means "it reached the peer, and a session exists once the reply comes back").
+ * Results are counts and statistics only. Device ids, keys, record keys and coordinates appear neither in results nor in failure messages (ADR 0030 answer 166(5)).
+ * <p>
+ * Simulation rules (the user's decisions; ADR 0030 answers 181 to 188; only the reference numbers are kept here):
+ * - The 1 to 3 devices known at joining are "stored peers". Both sides remember them and never release them. Volatile slots are 255 (total 256 - 1; answers 184 (6) and 190 (1); raised from 127 in DTAK-16).
+ * - A full device neither evicts anyone nor replies when it receives a handshake (answer 186 (5)). The starting side fails after 90 seconds, as the core does by default.
+ * - A release closes only the releasing side. No closing notice is sent. The peer keeps the slot (until the core's own mechanism closes it).
+ * - An r19-like device (without DHT) answers only handshakes from stored peers and silently drops DHT messages (answer 158 (4)).
  */
 final class DhtSim {
     private DhtSim(){}

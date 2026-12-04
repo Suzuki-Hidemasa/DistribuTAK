@@ -21,7 +21,14 @@ public final class DhtPeers {
     /** 探りのPINGを送る口。送り始められたときだけtrue。 */
     @FunctionalInterface public interface Prober { boolean send(DhtId peer,byte[] sessionId); }
 
-    public static final int MAX_STATES=256;
+    /**
+     * 状態の覚えの上限。相手の枠 256（揮発 255＋保存 1。LanGroup.MAX_PEERS）に、forget を待つ古い項目の余り 64 を足した値（DTAK-16）。
+     * あふれたら最も古い覚えから外す。通数の記録（MAX_BUDGETS）は別の表なので、外しても探りの予算は戻らない。
+     * <p>
+     * Cap on the state table: the 256 peer slots (255 volatile + 1 stored; LanGroup.MAX_PEERS) plus 64 spare for old entries waiting for forget (DTAK-16).
+     * On overflow the oldest entry is dropped. The probe counts (MAX_BUDGETS) are a separate table, so dropping does not restore the probe budget.
+     */
+    public static final int MAX_STATES=256+64;
     public static final int MAX_BUDGETS=1024;
     public static final int PEER_PER_DAY=12;
     public static final int GLOBAL_PER_MINUTE=30;

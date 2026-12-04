@@ -24,16 +24,20 @@ class SessionManagerTest {
         final AdminState state;
         AdminRecords.Record cert;
         final SessionManager sessions;
+        // ticker を読んだ回数（refresh の回数を数えるのに使う。DTAK-16）。
+        // How many times the ticker was read (used to count refreshes; DTAK-16).
+        int tickerReads;
         Node(int n) { this(n,256); }
         Node(int n,int limit) { this(n,limit,time.millis()); }
-        Node(int n,int limit,long issuedAt) {
-            identity=key(n);secret=key(n+10);id=Crypto.blake2s(Crypto.ed25519Public(identity));
+        Node(int n,int limit,long issuedAt) { this(key(n),key(n+10),limit,issuedAt); }
+        Node(byte[] identityKey,byte[] secretKey,int limit,long issuedAt) {
+            identity=identityKey;secret=secretKey;id=Crypto.blake2s(Crypto.ed25519Public(identity));
             state=new AdminState(group,Crypto.ed25519Public(admin),time,new InMemoryAdminRecordStore());
             var admins=AdminRecords.list(ADMINS,group,0,time.millis(),List.of(Crypto.ed25519Public(admin)),admin);
             state.bootstrap(admins,AdminRecords.signAnchor(admins,admin));
             state.acceptRevocations(AdminRecords.list(REVOCATIONS,group,0,time.millis(),List.of(),admin));
             cert=certificate(secret,issuedAt);
-            sessions=new SessionManager(state,cert,secret,psk,0,time,()->time.nanos,limit);
+            sessions=new SessionManager(state,cert,secret,psk,0,time,()->{tickerReads++;return time.nanos;},limit);
         }
         AdminRecords.Record certificate(byte[] handshake,long issued) {
             byte[] pub=Crypto.x25519Public(handshake);
@@ -365,6 +369,78 @@ class SessionManagerTest {
             throw new AssertionError(e);
         } finally {
             for(var node:nodes)node.close();
+        }
+    }
+    /**
+     * 256 を超えても重ならない鍵（AdminRecordsTest.key は 256 で折り返すので、多数の台では使えない）。
+     * X25519 は先頭のバイトの下位 3 ビットを捨てるので、値は 2・3 バイト目に入れる。
+     * <p>
+     * A key that does not repeat past 256 (AdminRecordsTest.key wraps at 256, so it cannot be used for many nodes).
+     * X25519 drops the low 3 bits of the first byte, so the value goes in the second and third bytes.
+     */
+    static byte[] wideKey(int value) { byte[] b=new byte[32];b[1]=(byte)value;b[2]=(byte)(value>>8);b[3]=(byte)0xA5;return b; }
+    /**
+     * 台数 257（自分＋256 台。DTAK-16 の LanGroup.MAX_PEERS）。保存した相手の 1 枠を残して、揮発の相手は 255 台まで。
+     * <p>
+     * Group size 257 (self + 256; LanGroup.MAX_PEERS of DTAK-16). One slot is kept for the stored peer; up to 255 volatile peers.
+     */
+    @Test void aGroupOf257ReservesOneSlotAndAdmitsTwoHundredFiftyFiveVolatilePeers() {
+        var nodes=new ArrayList<Node>();
+        try(var a=new Node(1,257);var stored=new Node(2)) {
+            a.remember(stored);stored.remember(a);
+            for(int i=0;i<256;i++){var node=new Node(wideKey(1000+i),wideKey(5000+i),256,time.millis());nodes.add(node);node.remember(a);}
+            for(int i=0;i<255;i++)assertNotNull(a.sessions.receive(nodes.get(i).sessions.start(a.id).packet()),"volatile peer "+i);
+            var last=nodes.get(255);
+            var refused=assertThrows(SecurityException.class,()->a.sessions.receive(last.sessions.start(a.id).packet()));
+            assertRefusedByLimit(refused,last);
+            // 保存した相手には 1 枠が空いている。
+            // One slot is free for the stored peer.
+            assertNotNull(a.sessions.receive(stored.sessions.start(a.id).packet()));
+            assertEquals(256,peerCount(a));
+        } catch(Exception e) {
+            throw new AssertionError(e);
+        } finally {
+            for(var node:nodes)node.close();
+        }
+    }
+    /**
+     * sessionIds は相手の数によらず refresh を 1 回だけ通し、並びごとに sessionId と同じ答えを返す（DTAK-16）。
+     * 状態が変わらない間は refresh 1 回で ticker を読む回数が決まっているので、ticker を読んだ回数で refresh の回数を数える。
+     * <p>
+     * sessionIds runs refresh only once whatever the number of peers, and gives the same answer as sessionId for each entry (DTAK-16).
+     * While the state does not change, one refresh reads the ticker a fixed number of times, so the ticker reads count the refreshes.
+     */
+    @Test void sessionIdsRefreshesOnceForManyPeers() {
+        try(var a=new Node(1);var b=new Node(2);var c=new Node(3)) {
+            connect(a,b);connect(a,c);
+            List<byte[]> ids=new ArrayList<>();
+            ids.add(b.id);ids.add(c.id);
+            // 知らない相手を足して 256 件にする。
+            // Pad with unknown peers up to 256 entries.
+            for(int i=0;ids.size()<256;i++)ids.add(wideKey(9000+i));
+            // refresh 1 回で ticker を読む回数（状態が変わらない間は同じ）。
+            // Ticker reads of one refresh (the same while the state does not change).
+            int before=a.tickerReads;
+            a.sessions.refresh();
+            int perRefresh=a.tickerReads-before;
+            assertTrue(perRefresh>0);
+            before=a.tickerReads;
+            List<byte[]> current=a.sessions.sessionIds(ids);
+            assertEquals(perRefresh,a.tickerReads-before,"one refresh for 256 peers");
+            assertEquals(256,current.size());
+            assertArrayEquals(a.sessions.sessionId(b.id),current.get(0));
+            assertArrayEquals(a.sessions.sessionId(c.id),current.get(1));
+            for(int i=2;i<256;i++)assertNull(current.get(i));
+            // 1 件ずつ尋ねると、件数だけ refresh を通る。
+            // Asking one by one runs refresh once per peer.
+            before=a.tickerReads;
+            for(byte[] id:ids)a.sessions.sessionId(id);
+            assertEquals(256*perRefresh,a.tickerReads-before);
+            // 写しなので、返した値を書き換えても核の番号は変わらない。
+            // The values are copies, so changing them does not change the core's ids.
+            byte[] kept=a.sessions.sessionId(b.id);
+            Arrays.fill(current.get(0),(byte)0);
+            assertArrayEquals(kept,a.sessions.sessionId(b.id));
         }
     }
     @Test void reservedFlagKeepsOneSlotFreeEvenBeforeStoredPeerArrives() {
