@@ -32,15 +32,30 @@ public class GrantRetryInvestigationTest {
             assertEquals(ManagedVerdict.Status.ACCEPTED,verifier.judge(future,null).status());
             long before=member.saveSeq;byte[] old=p.m.disk.state.value.clone();p.m.disk.failSave=failure;
             dht.step();
+            // 期限切れの所持証明では付与に入らず、保存前に取り消す。保持役は止めない（DTAK-22）。
+            // An expired possession proof never enters the grant; cancel before storage without stopping the holder (DTAK-22).
             assertEquals(0,p.m.disk.membershipAttempts);
-            assertFalse(dht.active());assertNotNull(p.m.endpoint());assertFalse(member.isAdministrator());
+            assertTrue(dht.active());assertNotNull(p.m.endpoint());assertFalse(member.isAdministrator());
             assertEquals(before,member.saveSeq);assertTrue(Arrays.equals(old,p.m.disk.state.value));
             assertFalse((boolean)LanControllerHarness.field(p.m.controller,"committedNotApplied"));
             assertNull(LanControllerHarness.field(p.m.controller,"outboundAdministration"));
+            assertEquals(1,store.pendingCount());
+            // 次の step では、同じ一覧を一般メンバーとして保存し、通信を続ける。
+            // On the next step, the same list is saved as an ordinary member and communication continues.
+            p.m.disk.failSave=false;
+            dht.step();
+            assertTrue(dht.active());assertNotNull(p.m.endpoint());assertEquals(0,store.pendingCount());
+            assertEquals(grant.version(),member.state.administrators().version());
+            assertFalse(member.isAdministrator());
+            assertEquals(0,p.m.disk.membershipAttempts);
+            assertFalse((boolean)LanControllerHarness.field(p.m.controller,"committedNotApplied"));
+            try(var restored=p.m.disk.load(p.wall)){
+                assertFalse(restored.isAdministrator());assertEquals(grant.version(),restored.state.administrators().version());
+            }
         }
     }
-    @Test public void pendingGrantStopsBeforeStorageEvenWhenStorageFails()throws Exception{retry(true);}
-    @Test public void pendingProofExpiresBeforeStorageEvenWhenStorageIsAvailable()throws Exception{retry(false);}
+    @Test public void expiredProofCancelsGrantWithoutStoppingHolderWhenStorageFails()throws Exception{retry(true);}
+    @Test public void expiredProofCancelsGrantWithoutStoppingHolderWhenStorageIsAvailable()throws Exception{retry(false);}
     @Test public void offerWaitHasNoIndependentPluginDeadline()throws Exception{
         try(var p=new UnknownOnlineTest.Pair()){
             AdministrationButtonsTest.prepare(p);

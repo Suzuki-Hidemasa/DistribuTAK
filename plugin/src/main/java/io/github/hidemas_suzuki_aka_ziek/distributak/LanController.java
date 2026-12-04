@@ -15,6 +15,7 @@ import io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.AdminStateTrust;
 import io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.DhtId;
 import io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.DhtWire;
 import io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.DiscoveryRecord;
+import io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.ManagedDhtStore;
 
 /** 状態と秘密は作業スレッドで所有し、UIには公開情報だけを渡す。 */
 final class LanController implements AutoCloseable {
@@ -1014,9 +1015,13 @@ final class LanController implements AutoCloseable {
             Crypto.wipe(group.administratorSecret);group.administratorSecret=activation[0];activation[0]=null;
             outboundAdministration=null;refreshManagement=true;message="管理者の権限を保存しました";return true;
         }catch(Exception failure){
-            if(saved[0]||group.saveSeq>before){committedNotApplied=true;storageStopped=true;reconnect.stop();}
-            else clearAdministration();
-            throw new IllegalStateException("付与を完了できません");
+            if(saved[0]||group.saveSeq>before){committedNotApplied=true;storageStopped=true;reconnect.stop();throw new IllegalStateException("付与を完了できません");}
+            // 保存前の失敗（保留の所持証明の期限切れなど）は付与を取り消し、保持役を止めない。
+            // 一覧は管理DHTの保留に残り、次の再試行で一般メンバーとして受ける（DTAK-22）。
+            // A pre-save failure (such as an expired pending possession proof) cancels the grant without stopping the holder.
+            // The list stays pending in the management DHT and is received as an ordinary member on the next retry (DTAK-22).
+            clearAdministration();
+            throw new ManagedDhtStore.PersistenceDeferred();
         }finally{Crypto.wipe(activation[0]);}
     }
     private void receivePreparationMessage(byte[] peer,byte[] session,RenewalMessage message)throws Exception {
