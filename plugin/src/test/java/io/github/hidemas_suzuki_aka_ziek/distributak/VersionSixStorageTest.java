@@ -363,7 +363,10 @@ public class VersionSixStorageTest {
                     assertThrows(IllegalStateException.class,()->storage().save(loaded));
                 }
                 assertThrows(IOException.class,()->storage().prepareNetwork(g));
-                assertThrows(IOException.class,()->storage().save(g));
+                // 読み込みのあとの破損として印が立つので、次の保存は止める側の例外になる（DTAK-20）。
+                // The post-load corruption sets the flags, so the next save fails as blocked (DTAK-20).
+                assertTrue(g.storageBlocked);assertTrue(g.invalidStopMarker);
+                assertThrows(IllegalStateException.class,()->storage().save(g));
                 assertEquals(writes,marker.writes);assertArrayEquals(invalid,marker.bytes);assertArrayEquals(original,f.state.value);
             }
         }
@@ -381,7 +384,10 @@ public class VersionSixStorageTest {
                     assertThrows(IllegalStateException.class,()->storage().save(loaded));
                 }
                 assertThrows(IOException.class,()->storage().prepareNetwork(g));
-                assertThrows(IOException.class,()->storage().save(g));
+                // 読み込みのあとの破損として印が立つので、次の保存は止める側の例外になる（DTAK-20）。
+                // The post-load corruption sets the flags, so the next save fails as blocked (DTAK-20).
+                assertTrue(g.storageBlocked);assertTrue(g.invalidStopMarker);
+                assertThrows(IllegalStateException.class,()->storage().save(g));
                 assertEquals(writes,marker.writes);assertArrayEquals(invalid,marker.bytes);
             }
         }
@@ -409,9 +415,53 @@ public class VersionSixStorageTest {
                     assertThrows(IllegalStateException.class,()->storage().save(loaded));
                 }
                 assertThrows(IOException.class,()->storage().prepareNetwork(g));
-                assertThrows(IOException.class,()->storage().save(g));
+                // 読み込みのあとの破損として印が立つので、次の保存は止める側の例外になる（DTAK-20）。
+                // The post-load corruption sets the flags, so the next save fails as blocked (DTAK-20).
+                assertTrue(g.storageBlocked);assertTrue(g.invalidStopMarker);
+                assertThrows(IllegalStateException.class,()->storage().save(g));
                 assertArrayEquals(before,marker.bytes);assertEquals(writes,marker.writes);
                 assertArrayEquals(state,f.state.value);assertArrayEquals(settings,f.settings.value);
+            }
+        }
+    }
+    /**
+     * 読み込みのあと版 5 のまま印が壊れたら、次の保存と口を開く準備で起動前の検査と同じ印を立てる（DTAK-20。04 §4.5）。
+     * <p>
+     * When the marker breaks after a version 5 load, the next save or network preparation sets the same flags as the startup check (DTAK-20, 04 §4.5).
+     */
+    @Test public void legacyMarkerCorruptedAfterLoadBlocksWithInvalidFlags()throws Exception{
+        for(boolean save:new boolean[]{true,false}){
+            marker.bytes=null;
+            try(var g=group()){
+                f.storage().save(g);
+                try(var loaded=storage().load(StorageGroupTest.CLOCK)){
+                    assertFalse(loaded.storageBlocked);assertFalse(loaded.invalidStopMarker);
+                    storage().prepareNetwork(loaded);assertNull(loaded.management);
+                    marker.bytes[0]^=1;marker.bytes[StopMarker.SLOT_BYTES]^=1;
+                    assertEquals(StopMarker.Status.INVALID,marker.marker().inspect().status());
+                    byte[] invalid=marker.bytes.clone(),state=f.state.value.clone(),settings=f.settings.value.clone();int writes=marker.writes;
+                    if(save)assertThrows(IOException.class,()->storage().save(loaded));
+                    else assertThrows(IOException.class,()->storage().prepareNetwork(loaded));
+                    assertTrue(loaded.storageBlocked);assertTrue(loaded.invalidStopMarker);assertNull(loaded.recoveryRequirement);
+                    assertEquals(writes,marker.writes);assertArrayEquals(invalid,marker.bytes);
+                    assertArrayEquals(state,f.state.value);assertArrayEquals(settings,f.settings.value);
+                }
+            }
+        }
+    }
+    /**
+     * 確保の I/O の失敗は印の破損ではない。INVALID の印は立てない（04 §4.5）。
+     * <p>
+     * An allocation I/O failure is not marker corruption, so the INVALID flags stay unset (04 §4.5).
+     */
+    @Test public void legacyAllocationFailureAfterLoadDoesNotSetInvalidFlags()throws Exception{
+        try(var g=group()){
+            f.storage().save(g);
+            try(var loaded=storage().load(StorageGroupTest.CLOCK)){
+                marker.failAllocation=true;
+                assertThrows(Exception.class,()->storage().prepareNetwork(loaded));
+                assertThrows(Exception.class,()->storage().save(loaded));
+                assertFalse(loaded.storageBlocked);assertFalse(loaded.invalidStopMarker);
             }
         }
     }

@@ -115,18 +115,43 @@ final class VersionSixStorage {
         if(pending!=null||group.storageBlocked)throw new IllegalStateException("保存を待たせています");
         try(var candidate=prepare(group,group.state.snapshot(),null,null,group.keyVersion,null,null,directory,labels)){return commit(group,candidate,target);}
     }
-    private void initialize(StopMarker.Target target)throws IOException{marker.initializeMigration(target);}
+    /**
+     * 旧形式の初期化の前に印を調べる。起動前の検査と同じ条件で壊れていれば、止める印を立ててから拒否する（DTAK-20。04 §4.5）。
+     * <p>
+     * Inspect the marker before legacy initialization. If it is broken under the same condition as the startup check, set the stop flags and then refuse (DTAK-20, 04 §4.5).
+     *
+     * @param group 旧形式のグループ。The legacy group.
+     * @param target 初期化する停止印の内容。The stop marker target to initialize.
+     * @throws IOException 印が壊れているか、確保に失敗したとき。When the marker is broken or allocation fails.
+     */
+    private void initialize(LanGroup group,StopMarker.Target target)throws IOException{
+        if(legacyMarkerBroken(group)){group.storageBlocked=true;group.invalidStopMarker=true;throw new IOException("停止の印を確認できません");}
+        marker.initializeMigration(target);
+    }
+    /**
+     * 旧形式で、印が INVALID で初期確保の途中とも認めないかを返す。起動前の検査と初期化の前で同じ判定を使う。
+     * <p>
+     * Returns whether a legacy marker is INVALID and not accepted as an interrupted initial allocation. The startup check and pre-initialization use the same decision.
+     *
+     * @param group 旧形式のグループ。The legacy group.
+     * @return 止めるべきなら true。True when it must stop.
+     * @throws IOException 印を読めないとき。When the marker cannot be read.
+     */
+    private boolean legacyMarkerBroken(LanGroup group)throws IOException{
+        return marker.inspect().status()==StopMarker.Status.INVALID&&!marker.canInitializeMigration(group.state.revocations().version(),
+                CorePersistenceCoordinator.revocationDigest(group.state.revokedSubjects()));
+    }
     synchronized void prepareNetwork(LanGroup group)throws Exception{
         if(group.storageBlocked||group.recoveryRequirement!=null)throw new IOException("通常通信を開始できません");
         if(group.management!=null){inspect(group);if(group.storageBlocked)throw new IOException("停止の印を確認できません");return;}
-        try(var candidate=prepare(group,group.state.snapshot(),null,null,group.keyVersion,null,null)){initialize(candidate.management.checkpoint.target);}
+        try(var candidate=prepare(group,group.state.snapshot(),null,null,group.keyVersion,null,null)){initialize(group,candidate.management.checkpoint.target);}
     }
     synchronized Candidate stage(LanGroup group)throws Exception{
         if(pending!=null||group.storageBlocked)throw new IllegalStateException("失効の保存中です");
         var candidate=prepare(group,group.state.snapshot(),null,null,group.keyVersion,null,null);
         try{
             checkSpace(candidate);
-            if(group.management==null)initialize(candidate.management.checkpoint.target);
+            if(group.management==null)initialize(group,candidate.management.checkpoint.target);
             files.write(candidate.management.generation,candidate.wire);return candidate;
         }catch(Exception e){candidate.close();throw e;}
     }
@@ -149,7 +174,7 @@ final class VersionSixStorage {
         // 受信では active の確定後に空きを検査する。予約済みの印の書込みを妨げない。
         // For received changes, check space after active is committed, preserving writes to the reserved marker.
         checkSpace(candidate);
-        if(group.management==null&&pending!=candidate)initialize(candidate.management.checkpoint.target);
+        if(group.management==null&&pending!=candidate)initialize(group,candidate.management.checkpoint.target);
         files.write(candidate.management.generation,candidate.wire);
         byte[] wire=stateEnvelope.seal(candidate.state);int size=wire.length;StateEnvelope.writeAtomic(wire,target);
         install(group,candidate);
@@ -159,8 +184,7 @@ final class VersionSixStorage {
     synchronized void inspectLegacy(LanGroup group)throws IOException{
         var current=marker.inspect();
         if(current.status()==StopMarker.Status.ACTIVE){block(group,current.target());return;}
-        if(current.status()==StopMarker.Status.INVALID&&!marker.canInitializeMigration(group.state.revocations().version(),
-                CorePersistenceCoordinator.revocationDigest(group.state.revokedSubjects()))){
+        if(current.status()==StopMarker.Status.INVALID&&legacyMarkerBroken(group)){
             group.storageBlocked=true;group.invalidStopMarker=true;return;
         }
         if(current.status()==StopMarker.Status.CLEAR&&(!Crypto.equal(current.target().revocationDigest(),CorePersistenceCoordinator.revocationDigest(group.state.revokedSubjects()))

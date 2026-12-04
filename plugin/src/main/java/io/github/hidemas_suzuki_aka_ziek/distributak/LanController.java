@@ -202,7 +202,7 @@ final class LanController implements AutoCloseable {
             }
             if(endpoint==null)releaseGroup();
         });
-        worker.repeat(()->{if(!stopped)try{poll();}catch(Exception e){fail("状態を確かめられません。通信を停止しました");}});
+        worker.repeat(()->{if(!stopped)try{poll();stopForInvalidStopMarker();}catch(Exception e){fail("状態を確かめられません。通信を停止しました");}});
         worker.repeatSync(()->{if(!stopped)try{pollSync();}catch(CotSync.ExternalCapacityException e){externalLimitReached=true;fail("外来の印の上限に達したため同期を止めました。消去して作成か加入をやり直してください");}catch(RuntimeException e){fail("同期を保存できません。消去して作成か加入をやり直してください");}});
     }
     private void log(String fixed){runtime.log.accept(fixed);}
@@ -238,7 +238,7 @@ final class LanController implements AutoCloseable {
         busy=true;publish();
         try{action.run();}catch(Unavailable e){message=e.getMessage();if(endpoint==null)releaseGroup();}
         catch(Exception|LinkageError e){fail("処理できません。通信を停止しました");}
-        finally{busy=false;publish();}
+        finally{stopForInvalidStopMarker();busy=false;publish();}
     },discarded);}
     private void fail(String fixed) {
         if(storageStopped||group!=null&&group.storageBlocked)fixed="保存がいっぱい";
@@ -349,6 +349,20 @@ final class LanController implements AutoCloseable {
         } finally {
             draining.set(false);if(inbox.size()!=0&&(persistence==null||persistence.state()!=CorePersistenceCoordinator.State.PERSISTING))scheduleDrain();
         }
+        stopForInvalidStopMarker();
+        publish();
+    }
+    /**
+     * 動いている間の保存や口を開く準備で停止印の破損に気づいたら、起動前の検査と同じ固定文にし、開いている口を閉じる（DTAK-20。04 §4.5）。
+     * <p>
+     * When a save or network preparation while running finds a broken stop marker, use the same fixed text as the startup check and close the open endpoint (DTAK-20, 04 §4.5).
+     */
+    private void stopForInvalidStopMarker(){
+        if(group==null||!group.invalidStopMarker)return;
+        invalidStopMarker=true;storageStopped=true;
+        if(endpoint==null)return;
+        reconnect.stop();
+        try{stopNetwork();}catch(RuntimeException e){log("LAN_STOPPED");}
         publish();
     }
     private void opened(UdpEndpoint next,LanRuntime.Link selected){endpoint=next;bound=selected;established=false;}
