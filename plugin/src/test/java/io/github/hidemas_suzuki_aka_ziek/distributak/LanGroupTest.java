@@ -11,14 +11,18 @@ import static org.junit.Assert.*;
 
 public class LanGroupTest {
     final Clock clock=Clock.fixed(Instant.ofEpochMilli(10_000_000_000L),ZoneOffset.UTC);
-    /** 自分以外の相手は 128 台まで（第12段。ADR 0030 答え 190・192）。コアへ渡す台数は自分を含めて 129。 */
-    @Test public void theGroupAdmitsOneHundredTwentyEightOtherPeers() {
-        assertEquals(128,LanGroup.MAX_PEERS);
+    /**
+     * 自分以外の相手は 256 台まで（DTAK-16。利用者の決定 2026-12-04。第12段の 128 から上げた）。コアへ渡す台数は自分を含めて 257。
+     * <p>
+     * Up to 256 peers other than self (DTAK-16; the user's decision on 2026-12-04, raised from 128 of stage 12). The size given to the core is 257 including self.
+     */
+    @Test public void theGroupAdmitsTwoHundredFiftySixOtherPeers() {
+        assertEquals(256,LanGroup.MAX_PEERS);
     }
     /** コアへ渡す台数は自分を含めて MAX_PEERS+1。加入（LanController）も復元（LanGroup.sessions）も coreGroupSize() を通す。 */
     @Test public void theGroupSizeGivenToTheCoreCountsTheLocalDeviceToo() {
         assertEquals(LanGroup.MAX_PEERS+1,LanGroup.coreGroupSize());
-        assertEquals(129,LanGroup.coreGroupSize());
+        assertEquals(257,LanGroup.coreGroupSize());
     }
     @Test public void createsAdministratorAndRestoresSameKeysAndVerifiedRecords() throws Exception {
         try(var group=LanGroup.create(54321,clock,new SecureRandom())) {

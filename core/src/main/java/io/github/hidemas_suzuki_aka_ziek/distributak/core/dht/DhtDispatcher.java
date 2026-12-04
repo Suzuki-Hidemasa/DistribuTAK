@@ -983,19 +983,40 @@ public final class DhtDispatcher implements DhtTransport {
         long now=tickStarted();
         Started s=started.get(peer);
         // どちらが始めたかは、started（自分が握手を始めた相手の覚え）と candidates().attemptFor(peer)（動いている試み）の両方で見分ける。
+        // Who started it is told by both started (the peers whose handshake we started) and candidates().attemptFor(peer) (the running attempt).
         // 両方あれば自分が始めた握手が通った。試みがなくなっていれば、相手からつなぎ直してきたものとして覚えから外す。
+        // If both exist, the handshake we started succeeded. If the attempt is gone, treat it as the peer reconnecting and drop it.
+        // ただし、核が前のセッションを覚えていて番号だけが違うとき（2 分ごとの作り直し。DTAK-16）は外さない。
+        // But keep it when the core still holds an earlier session and only the id differs (the 2-minute renewal; DTAK-16).
         if(s!=null) {
             Optional<DhtCandidates.Attempt> attempt=node.candidates().attemptFor(peer);
             if(attempt.isPresent()&&!s.sessionSeen) {
                 // 自分が始めた握手が通った。探りの結果が出るまで試みは閉じない。
                 node.candidates().answered(attempt.get());
                 s.sessionSeen=true;s.lastActive=now;
-            } else if(!s.sessionSeen||attempt.isEmpty()) {
+            } else if(!s.sessionSeen||(attempt.isEmpty()&&!isRenewal(peer,sessionId))) {
                 // 試みが動いていないのにセッションが始まった＝相手からつなぎ直してきた。自分が始めた相手の覚えから外す。
+                // DTAK-16: ただし自分が始めた相手のセッションの作り直し（2 分ごと。どちらの側が握手を始めてもよい）は、ここに来ない。
+                // 枠は途切れていない（途切れたら volatilePeerForgotten で覚えから外れている）ので、自分が始めた相手のまま残す。
+                // 作り直しは使った印ではないので、手放しまでの 30 秒（lastActive）は延ばさない。
+                // A session started while no attempt runs = the peer reconnected by itself. Drop it from the peers we started.
+                // DTAK-16: but a renewal of a session we started (every 2 minutes; either side may start the handshake) does not come here.
+                // The slot never lapsed (if it had, volatilePeerForgotten would have dropped the entry), so it stays a peer we started.
+                // A renewal is not a sign of use, so the 30 seconds before release (lastActive) are not extended.
                 started.remove(peer);
             }
         }
         peers.sessionStarted(peer,sessionId);
+    }
+
+    /**
+     * 作り直しか。核がその相手の前のセッションを覚えていて、番号だけが違う。
+     * <p>
+     * Whether this is a renewal: the core still holds an earlier session for the peer and only the id differs.
+     */
+    private boolean isRenewal(DhtId peer,byte[] sessionId) {
+        byte[] previous=peers.sessionOf(peer);
+        return previous!=null&&!Arrays.equals(previous,sessionId);
     }
 
     /** ネットワークが変わった。保留・探りの状態・転送を捨てる。通数の記録は残る（DhtPeers）。 */

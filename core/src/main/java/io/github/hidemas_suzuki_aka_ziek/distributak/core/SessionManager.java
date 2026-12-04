@@ -746,6 +746,28 @@ public final class SessionManager implements AutoCloseable {
     public synchronized byte[] sessionId(byte[] id) {
         Crypto.length(id,32);refresh();Peer p=peers.get(key(id));return p!=null&&p.active!=null?p.active.id.clone():null;
     }
+    /**
+     * 複数の相手の今のセッション番号を、1 回の refresh でまとめて返す（DTAK-16。LanDht の 1 秒ごとの作り直しの追いかけ用）。
+     * 返す並びは ids と同じ順で、セッションの無い相手は null。返すのは公開の番号の写しだけで、鍵は返さない。
+     * refresh で全体が閉じたときは、すべて null を返す。
+     * <p>
+     * Returns the current session ids of several peers with a single refresh (DTAK-16; used by LanDht to follow renewals every second).
+     * The list is in the same order as ids, with null for a peer without a session. Only copies of the public ids are returned, never keys.
+     * If refresh closes the whole manager, every entry is null.
+     *
+     * @param ids 相手の識別子（各 32 バイト）。Peer ids (32 bytes each).
+     * @return 今のセッション番号の並び。The current session ids.
+     */
+    public synchronized List<byte[]> sessionIds(List<byte[]> ids) {
+        for(byte[] id:ids)Crypto.length(id,32);
+        refresh();
+        List<byte[]> out=new ArrayList<>(ids.size());
+        for(byte[] id:ids) {
+            Peer p=closed?null:peers.get(key(id));
+            out.add(p!=null&&p.active!=null?p.active.id.clone():null);
+        }
+        return out;
+    }
     /** 指定した確立済みセッションを相手が始めたか。世代が変わったらfalse。 */
     public synchronized boolean isPeerInitiatedSession(byte[] peerId,byte[] sessionId) {
         Crypto.length(peerId,32);Crypto.length(sessionId,16);refresh();Peer peer=peers.get(key(peerId));

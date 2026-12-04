@@ -53,6 +53,7 @@ public class ManagedPublicationFixTest {
             c.issuer=(v,t)->DiscoveryRecord.issue(g.groupId,g.identitySecret,Crypto.x25519Public(g.handshakeSecret),c.ipv4,50000,v,t);c.management=node.exchange;
             c.wire=new LanDht.Wire(){
                 public byte[] sessionId(byte[] peer){return node.sessions.sessionId(peer);}
+                public List<byte[]> sessionIds(List<byte[]> peers){return node.sessions.sessionIds(peers);}
                 public AuthenticatedPeer authenticated(byte[] peer,byte[] session){var current=node.sessions.verifiedSession(peer);return current!=null&&Crypto.equal(current.sessionId(),session)?AuthenticatedPeer.fromVerifiedSession(current):null;}
                 public boolean send(byte[] peer,byte[] session,byte[] wire){frames.add(new Frame(node,peer,wire.clone()));return true;}
                 public boolean release(byte[] peer){return false;}

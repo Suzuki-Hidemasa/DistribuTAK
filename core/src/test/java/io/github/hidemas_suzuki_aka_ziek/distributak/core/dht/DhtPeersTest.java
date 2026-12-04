@@ -107,14 +107,34 @@ class DhtPeersTest {
         var f=new Fixture();
         for(int round=0;round<30;round++) {
             f.peers.sessionStarted(id(1),session(round+1));
-            // 256 台を入れて、id(1) を状態の覚えから追い出す。
-            for(int n=0;n<DhtPeers.MAX_STATES;n++){f.peers.sessionStarted(id(1000+round*300+n),session(1));}
+            // MAX_STATES 台を入れて、id(1) を状態の覚えから追い出す（回ごとに番号が重ならないよう 400 ずつずらす）。
+            // Insert MAX_STATES peers to evict id(1) from the state table (shifted by 400 per round so the ids do not overlap).
+            for(int n=0;n<DhtPeers.MAX_STATES;n++){f.peers.sessionStarted(id(1000+round*400+n),session(1));}
             f.advance(2*MINUTE);
         }
         assertTrue(f.sentTo(id(1))<=12,"sent "+f.sentTo(id(1)));
         // 他の 256 台が全体の毎分 30 通の枠を使うので、id(1) に回る探りは少ない。0 通でない（実際に送った）ことだけ確かめる。
         assertTrue(f.sentTo(id(1))>=1,"sent "+f.sentTo(id(1)));
         assertTrue(f.peers.stateCount()<=DhtPeers.MAX_STATES);
+    }
+    /**
+     * 生きた相手（揮発 255＋保存 1＝256 台）のほかに、消える知らせ（forget）を待つ古い項目が 64 件あっても、いちばん古い生きた相手を押し出さない（DTAK-16）。
+     * <p>
+     * Even with 64 old entries waiting for forget besides the live peers (255 volatile + 1 stored = 256), the oldest live peer is not evicted (DTAK-16).
+     */
+    @Test void liveStatesSurviveOldEntriesWaitingToBeForgotten() {
+        var f=new Fixture();
+        f.peers.sessionStarted(id(1),session(1));
+        assertTrue(f.peers.probeAnswered(id(1),session(1)));
+        // セッションが消えたが、forget がまだ届いていない 64 台。
+        // 64 peers whose session is gone but whose forget has not arrived yet.
+        for(int n=0;n<64;n++)f.peers.sessionStarted(id(2000+n),session(1));
+        // 残りの生きた相手 255 台。
+        // The other 255 live peers.
+        for(int n=0;n<255;n++)f.peers.sessionStarted(id(3000+n),session(1));
+        assertTrue(f.peers.isYes(id(1)),"the oldest live peer stays");
+        assertArrayEquals(session(1),f.peers.sessionOf(id(1)));
+        assertEquals(1+64+255,f.peers.stateCount());
     }
     @Test void whenTheBudgetTableIsFullANewPeerIsNotProbedAndIsTreatedAsNo() {
         var f=new Fixture();

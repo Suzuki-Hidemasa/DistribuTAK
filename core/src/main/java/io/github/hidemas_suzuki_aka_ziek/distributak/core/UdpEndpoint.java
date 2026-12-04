@@ -364,6 +364,26 @@ public final class UdpEndpoint implements AutoCloseable {
     public byte[] sessionId(byte[] id) {
         synchronized(lock) { try { return closed||sessions==null?null:sessions.sessionId(id); } finally { stopIfSessionsClosed(); } }
     }
+    /**
+     * 複数の相手の今のセッション番号を、SessionManager の 1 回の refresh でまとめて返す（DTAK-16）。
+     * 並びは ids と同じ順で、セッションの無い相手・閉じたあとは null。番号の写しだけで、鍵は返さない。
+     * <p>
+     * Returns the current session ids of several peers with a single SessionManager refresh (DTAK-16).
+     * The list is in the same order as ids, with null for a peer without a session or after closing. Only copies of the ids, never keys.
+     *
+     * @param ids 相手の識別子（各 32 バイト）。Peer ids (32 bytes each).
+     * @return 今のセッション番号の並び。The current session ids.
+     */
+    public List<byte[]> sessionIds(List<byte[]> ids) {
+        synchronized(lock) {
+            try {
+                if(closed||sessions==null) {
+                    return new ArrayList<>(Collections.nCopies(ids.size(),(byte[])null));
+                }
+                return sessions.sessionIds(ids);
+            } finally { stopIfSessionsClosed(); }
+        }
+    }
     /** 期待した管理者始動のセッションが今も同じときだけ、既存のFIRSTを始める（答え212）。 */
     public boolean start(byte[] peerId,byte[] expectedSession) {
         Crypto.length(expectedSession,16);
