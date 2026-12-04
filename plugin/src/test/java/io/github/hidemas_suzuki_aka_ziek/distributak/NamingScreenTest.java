@@ -21,10 +21,12 @@ public class NamingScreenTest {
      * 2 つのノードの仮の時計を、別々の歩幅（100 ms と 137 ms）で進めながら待つ。
      * 同じ歩幅だと、両側の 5 秒の再送と最初のパケットの送信が毎回重なり、
      * 負荷の高い全体実行で握手が終わらないまま 90 秒の試行の予算が切れることがある（DTAK-28）。
+     * ただし DTAK-32 で、reconnect の失敗の本当の原因は止まった壁時計による 1 通目の時刻の再生の拒否と分かった（reconnect の中で直した）。
      * <p>
      * Waits while advancing the two nodes' fake clocks with different step sizes (100 ms and 137 ms).
      * With equal steps, both sides' 5-second retries and first-packet sends coincide every time,
      * and under a heavily loaded full run the 90-second attempt budget can expire before the handshake completes (DTAK-28).
+     * However, DTAK-32 found that the real cause of the reconnect failures was replay rejection of the first packet's timestamp under the frozen wall clock (fixed inside reconnect).
      */
     static void untilStaggered(LanControllerHarness.Check check,LanControllerHarness a,LanControllerHarness m)throws Exception{
         long end=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(8);
@@ -55,6 +57,11 @@ public class NamingScreenTest {
             }
             p.a.tick();assertNull(p.a.ui.confirmation);
         }
+        // 試験の壁時計は止まっている。進めないと、作り直した M のセッション管理の最初の 1 通目の時刻が、
+        // A が前に受けた M の 1 通目の時刻以下になり、A が古い時刻として断り続ける（実機では時計が進む。DTAK-32）。
+        // The test wall clock is frozen. Without advancing it, the first packet of M's recreated session manager carries a
+        // timestamp no later than the M first packet A accepted before, and A keeps refusing it as stale (on devices the clock advances; DTAK-32).
+        p.wall.now.addAndGet(1_000L);
         p.m.controller.connect();p.m.drain();
         try{untilStaggered(()->p.a.ui.confirmation!=null,p.a,p.m);}
         catch(AssertionError failure){
