@@ -56,25 +56,108 @@ public class GrantRetryInvestigationTest {
     }
     @Test public void expiredProofCancelsGrantWithoutStoppingHolderWhenStorageFails()throws Exception{retry(true);}
     @Test public void expiredProofCancelsGrantWithoutStoppingHolderWhenStorageIsAvailable()throws Exception{retry(false);}
-    @Test public void offerWaitHasNoIndependentPluginDeadline()throws Exception{
+    /**
+     * 管理者にするの確認を確定し、OFFER_WAIT に入った待ちを返す。
+     * <p>
+     * Confirm the offer and return the pending value that entered OFFER_WAIT.
+     */
+    private static Object offerWait(UnknownOnlineTest.Pair p)throws Exception{
+        AdministrationButtonsTest.prepare(p);
+        Object token=AdministrationButtonsTest.select(p,LanController.ManagementAction.OFFER);
+        p.a.controller.confirmManagement(token);p.a.drain();
+        Object waiting=LanControllerHarness.field(p.a.controller,"managementPending");assertNotNull(waiting);
+        assertEquals("OFFER_WAIT",LanControllerHarness.field(waiting,"step").toString());
+        assertTrue((boolean)LanControllerHarness.field(p.a.controller,"managementBusy"));
+        return waiting;
+    }
+    /**
+     * 管理者側の今の単調時計の値。
+     * <p>
+     * The administrator's current monotonic clock value.
+     */
+    private static long now(UnknownOnlineTest.Pair p)throws Exception{
+        return ((java.util.function.LongSupplier)LanControllerHarness.field(LanControllerHarness.field(p.a.controller,"runtime"),"nanos")).getAsLong();
+    }
+    /**
+     * 待ちの起点を、今の単調時計から delta だけ前へずらす（負なら先の時刻にする）。
+     * <p>
+     * Move the start of the wait delta before the current monotonic clock (to a later time if negative).
+     */
+    private static void began(UnknownOnlineTest.Pair p,Object waiting,long delta)throws Exception{
+        var field=waiting.getClass().getDeclaredField("offerBegan");field.setAccessible(true);field.setLong(waiting,now(p)-delta);
+    }
+    private static void assertCancelled(UnknownOnlineTest.Pair p)throws Exception{
+        assertNull(LanControllerHarness.field(p.a.controller,"managementPending"));
+        assertFalse((boolean)LanControllerHarness.field(p.a.controller,"managementBusy"));
+        assertFalse(p.a.ui.last.busy);
+        assertTrue(p.a.ui.last.text.contains(LanController.OFFER_EXPIRED));
+        assertFalse(UnknownOnlineTest.group(p.m).isAdministrator());
+    }
+    // 期限の境目は核の保留と同じ 600 秒。600 秒−1 は残り、600 秒で切れる。時計が戻ったときも切れる（DTAK-23）。
+    // The boundary is the core hold's 600 s: 600 s - 1 stays, 600 s expires, and a clock that went back expires (DTAK-23).
+    @Test public void offerDeadlineUsesCorePendingBoundary(){
+        long began=1_000L;
+        assertFalse(LanController.offerExpired(began,began));
+        assertFalse(LanController.offerExpired(began,began+GroupAdministration.PENDING_NANOS-1));
+        assertTrue(LanController.offerExpired(began,began+GroupAdministration.PENDING_NANOS));
+        assertTrue(LanController.offerExpired(began,began+GroupAdministration.PENDING_NANOS+1));
+        assertTrue(LanController.offerExpired(began,began-1));
+    }
+    // 起点は確定で OFFER を送る直前に記録する。
+    // The start is recorded just before the confirmation sends OFFER.
+    @Test public void offerWaitRecordsStartBeforeOffer()throws Exception{
         try(var p=new UnknownOnlineTest.Pair()){
             AdministrationButtonsTest.prepare(p);
             Object token=AdministrationButtonsTest.select(p,LanController.ManagementAction.OFFER);
+            long before=now(p);
             p.a.controller.confirmManagement(token);p.a.drain();
             Object waiting=LanControllerHarness.field(p.a.controller,"managementPending");assertNotNull(waiting);
-            assertEquals("OFFER_WAIT",LanControllerHarness.field(waiting,"step").toString());
-            var service=(GroupAdministration)LanControllerHarness.field(p.a.controller,"incomingAdministration");
-            var time=new java.util.concurrent.atomic.AtomicLong();
-            var nanos=GroupAdministration.class.getDeclaredField("nanos");nanos.setAccessible(true);nanos.set(service,(java.util.function.LongSupplier)time::get);
-            var entries=(Map<?,?>)LanControllerHarness.field(service,"pending");assertEquals(1,entries.size());
-            Object pending=entries.values().iterator().next();long began=(long)LanControllerHarness.field(pending,"began");
-            var expire=GroupAdministration.class.getDeclaredMethod("expire");expire.setAccessible(true);
-            for(long delta:new long[]{GroupAdministration.PENDING_NANOS-1,GroupAdministration.PENDING_NANOS,GroupAdministration.PENDING_NANOS+1}){
-                time.set(began+delta);expire.invoke(service);
-                p.a.tick();assertSame(waiting,LanControllerHarness.field(p.a.controller,"managementPending"));
-                assertTrue((boolean)LanControllerHarness.field(p.a.controller,"managementBusy"));
-                assertEquals(delta<GroupAdministration.PENDING_NANOS?1:0,entries.size());
-            }
+            long began=(long)LanControllerHarness.field(waiting,"offerBegan");
+            assertTrue(began>=before);assertTrue(began<=now(p));
+        }
+    }
+    // 期限の前は待ちを残す。
+    // Before the deadline the wait stays.
+    @Test public void offerWaitStaysBeforeDeadline()throws Exception{
+        try(var p=new UnknownOnlineTest.Pair()){
+            Object waiting=offerWait(p);
+            began(p,waiting,GroupAdministration.PENDING_NANOS-60_000_000_000L);p.a.tick();
+            assertSame(waiting,LanControllerHarness.field(p.a.controller,"managementPending"));
+            assertTrue((boolean)LanControllerHarness.field(p.a.controller,"managementBusy"));
+            assertTrue(p.a.ui.last.busy);
+            assertFalse(p.a.ui.last.text.contains(LanController.OFFER_EXPIRED));
+        }
+    }
+    // 期限で待ちを取り消し、固定文を出して busy を解く。
+    // At the deadline the wait is cancelled, the fixed text is shown and busy is cleared.
+    @Test public void offerWaitCancelsAtDeadlineWithFixedText()throws Exception{
+        try(var p=new UnknownOnlineTest.Pair()){
+            Object waiting=offerWait(p);
+            began(p,waiting,GroupAdministration.PENDING_NANOS);p.a.tick();
+            assertCancelled(p);
+        }
+    }
+    // 時計が戻ったときも取り消す。
+    // A clock that went back also cancels.
+    @Test public void offerWaitCancelsWhenClockGoesBack()throws Exception{
+        try(var p=new UnknownOnlineTest.Pair()){
+            Object waiting=offerWait(p);
+            began(p,waiting,-60_000_000_000L);p.a.tick();
+            assertCancelled(p);
+        }
+    }
+    // 期限内に所持証明が届けば付与し、期限切れの文は出さない。
+    // A possession proof within the deadline grants, without the expired text.
+    @Test public void keyProofWithinDeadlineGrants()throws Exception{
+        try(var p=new UnknownOnlineTest.Pair()){
+            Object waiting=offerWait(p);
+            // until は 1 回ごとに時計を 100 ミリ秒進め、最大で約 160 秒進むため、期限まで半分の余裕を残す。
+            // until advances the clock 100 ms per loop, up to about 160 s, so leave half the deadline as margin.
+            began(p,waiting,GroupAdministration.PENDING_NANOS/2);
+            LanProofRenewalTest.until(()->UnknownOnlineTest.group(p.m).isAdministrator(),p.a,p.m);
+            LanProofRenewalTest.until(()->LanControllerHarness.field(p.a.controller,"managementPending")==null,p.a,p.m);
+            assertFalse((boolean)LanControllerHarness.field(p.a.controller,"managementBusy"));
+            assertFalse(p.a.ui.last.text.contains(LanController.OFFER_EXPIRED));
         }
     }
 }

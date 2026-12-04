@@ -136,6 +136,9 @@ final class LanController implements AutoCloseable {
         NamingCandidates namingCandidates;
         AdminRecords.Record target,targetReplacement;byte[] targetSession;String label;
         ManagementAction action;boolean naming;
+        // OFFER を送る直前の単調時計の値。OFFER_WAIT の期限の起点（04 §4.5）。
+        // Monotonic clock value just before sending OFFER; the start of the OFFER_WAIT deadline (04 §4.5).
+        long offerBegan;
         final Map<Object,AdminRecords.Record> choices=new LinkedHashMap<>();
         ManagementPending(Ticket ticket,long generation,LanGroup group){
             this.ticket=ticket;this.generation=generation;owner=group;keyVersion=group.keyVersion;
@@ -165,6 +168,9 @@ final class LanController implements AutoCloseable {
     private static final String EXPIRED="証明書の期限が切れました。管理者の新しい招待を読んでください";
     private static final String CLOCK="端末の時計がずれています。時計を合わせてからATAKを起動し直してください";
     private static final String INTERNAL="内部の異常で通信を止めました。記録は消していません";
+    // OFFER_WAIT の期限が切れたときの固定文（04 §4.5）。
+    // Fixed text shown when the OFFER_WAIT deadline passes (04 §4.5).
+    static final String OFFER_EXPIRED="相手の確認が届かないため、操作を取り消しました。管理者にするを押してやり直してください";
     private static final String RETRY_STOPPED="続けて3回失敗したため、自動のつなぎ直しを止めました。原因を直してから接続するを押してください";
     interface Action {void run()throws Exception;}
     LanController(Ui ui,LanRuntime runtime) {
@@ -838,6 +844,7 @@ final class LanController implements AutoCloseable {
             try{
                 if(value.action==ManagementAction.OFFER){
                     value.step=ManagementStep.OFFER_WAIT;value.token=new Object();managementBusy=true;main.accept(ui::hideManagementConfirmation);
+                    value.offerBegan=runtime.nanos.getAsLong();
                     sendAdministration(peer,value.targetSession,incoming().offer(managedSessions,peer));message="相手の確認を待っています";
                 }else{approveAdministration(peer);cancelPreparation();}
             }catch(Exception failure){cancelPreparation();message="付与を完了できませんでした";}
@@ -945,6 +952,16 @@ final class LanController implements AutoCloseable {
             cancelPreparation();message=invitation?"招待を止めました。形式の切り替えを確かめてください":"操作を取り消しました。切り替えを完了できません";publish();
         }
     }
+    /**
+     * OFFER_WAIT の期限が切れたか。期限は核の {@link GroupAdministration#PENDING_NANOS}（仮の値）。時計が戻ったときも切れたとみなす。
+     * <p>
+     * Whether the OFFER_WAIT deadline has passed. The deadline is the core {@link GroupAdministration#PENDING_NANOS} (a provisional value). A clock that went back also counts as expired.
+     *
+     * @param began OFFER を送る直前の単調時計の値。Monotonic clock value just before sending OFFER.
+     * @param now 今の単調時計の値。The current monotonic clock value.
+     * @return 切れたら true。True if expired.
+     */
+    static boolean offerExpired(long began,long now){return now<began||now-began>=GroupAdministration.PENDING_NANOS;}
     private void cancelPreparation(){
         managementPending=null;removalBasis=null;
         individualRemoval=false;
@@ -1339,6 +1356,10 @@ final class LanController implements AutoCloseable {
         if(dht!=null)dht.step();
         if(refreshManagement){refreshManagement=false;if(dht!=null){dht.close();dht=null;}startDht(endpoint,managedSessions,bound,generation.get());}
         if(committedNotApplied){stopNetwork();publish();return;}
+        // OFFER_WAIT は核の所持証明の保留と同じ期限で取り消す。再送・取消用の通信はしない（04 §4.5）。
+        // Cancel OFFER_WAIT at the same deadline as the core possession-proof hold; no resend and no cancel message (04 §4.5).
+        if(managementPending!=null&&managementPending.step==ManagementStep.OFFER_WAIT
+                &&offerExpired(managementPending.offerBegan,runtime.nanos.getAsLong())){cancelPreparation();message=OFFER_EXPIRED;}
         if(managementPending!=null&&!managementCurrent(managementPending))cancelPreparation();
         pollNaming();
         pollPreparation();
