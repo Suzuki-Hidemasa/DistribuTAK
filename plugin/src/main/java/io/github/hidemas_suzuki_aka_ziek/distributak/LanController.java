@@ -1685,6 +1685,13 @@ final class LanController implements AutoCloseable {
             // 同じ身元が有効な新しい証明書で残っていれば、下で保存し直す前に記録するため、相手を保存し直す処理より先に見る。
             // When the saved peer was dropped because its signer left, treat the session with it as not established (04 §4.5).
             // This is checked before the peer is saved again below, so that the drop is logged even when the same identity remains with a valid new certificate.
+            // 署名者が外れた保存の相手を、出し直した更新待ちへ差し替えて保存したら、口の期待もその証明書へ替える（04 §4.5）。
+            // When the saved peer whose signer left was replaced with its reissued pending renewal, the endpoint's expectation is switched to that certificate too (04 §4.5).
+            if(group.signerRemovedPeerReplaced&&group.peerCertificate!=null&&endpoint!=null){
+                group.signerRemovedPeerReplaced=false;
+                try{endpoint.expectPeerCertificate(group.peerCertificate);log("LAN_SIGNER_REMOVED_PEER_REPLACED");}
+                catch(RuntimeException failure){log("LAN_SIGNER_REMOVED_PEER_REPLACE_FAILED");}
+            }
             if(group.peerCertificate==null&&group.signerRemovedPeerForgotten&&peerInCore){established=false;peerInCore=false;log("LAN_SIGNER_REMOVED_PEER");}
             if(!peers.isEmpty()) {
                 var peer=peers.get(0);

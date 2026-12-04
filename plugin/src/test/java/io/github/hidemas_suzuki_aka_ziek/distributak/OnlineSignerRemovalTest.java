@@ -13,11 +13,13 @@ import static org.junit.Assert.*;
  * 外す前に出し直した証明書へ、出す側・受ける側の保存の枠が N+2 の保存より前に替わるため（試験の進め方での結果。04 §4.5 に、時刻しだいで替わる前に N+2 が届く余地を書いた）。
  * 捨てたあとで保存し直しても見逃さないように、捨てた記録（{@code LAN_SIGNER_REMOVED_PEER}。相手を保存し直す処理より先に出す）と画面の文も見る。
  * また、捨てた相手と同じ身元が有効な新しい証明書で残るときは、自動で保存の相手に登録し直す（2026-12-05 の利用者の決定 B）。
+ * 出し直した更新待ちがあれば、捨てずにそれへ差し替える（2026-12-05 の利用者の決定）。ただし、オンラインの出し直しは名簿に入り、更新待ちには入らないので、その競合は決定 B で戻る。
  * <p>
  * When both devices are online during a removal (stage 2 and the ordinary "remove administrator"), the saved peer is not dropped (04 §4.5),
  * because both the issuing and the receiving side's saved slot switches to the reissued certificate before the N+2 save (as observed with this test's pacing; 04 §4.5 records that, depending on timing, N+2 may arrive before the switch).
  * So that a re-save after a drop is not missed, the drop log ({@code LAN_SIGNER_REMOVED_PEER}, emitted before the peer is saved again) and the screen text are checked too.
  * When the same identity as the dropped peer remains with a valid new certificate, it is registered again as the saved peer automatically (the user's decision B of 2026-12-05).
+ * When there is a reissued pending renewal, the peer is replaced with it instead of being dropped (the user's decision of 2026-12-05). However, the online reissue goes to the roster, not to the pending renewals, so that race recovers through decision B.
  */
 public class OnlineSignerRemovalTest {
     static final String DROPPED="LAN_SIGNER_REMOVED_PEER";
@@ -34,14 +36,33 @@ public class OnlineSignerRemovalTest {
             assertNotNull(saved.peerCertificate);assertFalse(Crypto.equal(saved.peerCertificate.signer(),removedKey));
         }
     }
+    // 保存の相手の更新待ちの有無と、名簿に同じ身元の、外す鍵でない署名の証明書があるか。
+    // Whether the saved peer has a pending renewal, and whether the roster holds a certificate of the same identity not signed by the removed key.
+    static String pendingAndRoster(LanGroup g,byte[] removed){
+        boolean roster=false;
+        if(g.management!=null){for(byte[] encoded:g.management.roster){var r=AdminRecords.decode(encoded);
+            if(r.kind()==AdminRecords.Kind.CERTIFICATE&&Crypto.equal(r.field(0),g.peerCertificate.field(0))&&!Crypto.equal(r.signer(),removed)){roster=true;}}}
+        return "pending="+(g.pendingRenewal(Crypto.blake2s(g.peerCertificate.field(0)))!=null)+" roster="+roster;
+    }
     @Test public void onlineStageTwoKeepsBothSavedPeers()throws Exception{
         try(var p=AdminRestoreStageOneTest.ready()){
             long n=AdminRemovalWindowTest.restored(p);
             byte[] restored=Crypto.ed25519Public(group(p.a).administratorSecret);
+            // N+2 の保存のとき、どちらの端末も保存の相手の更新待ちを持たず、名簿に出し直した証明書があることを記録する（04 §4.5。差し替えの決まりがこの競合を閉じない理由）。
+            // Records that at the N+2 save neither device holds a pending renewal for its saved peer and the roster holds the reissued certificate (04 §4.5; why the replacement rule does not close this race).
+            var seen=new java.util.ArrayList<String>();
+            for(var h:java.util.List.of(p.m,p.a)){
+                var armed=new java.util.concurrent.atomic.AtomicBoolean(true);
+                h.disk.beforeCandidateSave=()->{
+                    try{if(armed.getAndSet(false)){seen.add(pendingAndRoster(group(h),restored));}}catch(Exception e){throw new IllegalStateException(e);}
+                };
+            }
             AdminRemovalWindowTest.confirmStageTwo(p);
             LanProofRenewalTest.until(()->AdminRemovalWindowTest.version(p.m)==n+3,p.a,p.m);
             LanProofRenewalTest.until(()->AdminRemovalWindowTest.version(p.a)==n+3,p.a,p.m);
             AdminRemovalWindowTest.ticks(10,p.a,p.m);
+            p.m.disk.beforeCandidateSave=null;p.a.disk.beforeCandidateSave=null;
+            assertEquals(java.util.List.of("pending=false roster=true","pending=false roster=true"),seen);
             keptPeer(p.m,restored);keptPeer(p.a,restored);
             assertTrue(p.a.endpoint().isEstablished(group(p.m).id())&&p.m.endpoint().isEstablished(group(p.a).id()));
         }
@@ -139,10 +160,10 @@ public class OnlineSignerRemovalTest {
         }
     }
     /**
-     * 決定 B（起動し直したとき。今の動きとして固定する。直し方は決まっていない）: 捨てたあと、保存し直す前に ATAK を起動し直すと、口の期待と核の表が消え、保存の枠も空なので、
+     * 決定 B（起動し直したとき。2026-12-05 の利用者の決定で、今の動きのままとし、戻った端末には招待から入り直してもらう）: 捨てたあと、保存し直す前に ATAK を起動し直すと、口の期待と核の表が消え、保存の枠も空なので、
      * 起動し直した側からは接続を始めず、相手が接続し直しても握手を受けない。保存の相手は戻らず、入り直しが要る。捨てた印は保存しないので、捨てた文も出ない。
      * <p>
-     * Decision B (after a restart; pinned as the current behaviour, how to fix it is undecided): if ATAK restarts after the drop and before the peer is saved again, the endpoint's expectation and the core table are gone
+     * Decision B (after a restart; by the user's decision of 2026-12-05 the current behaviour stays, and the returning device rejoins from an invitation): if ATAK restarts after the drop and before the peer is saved again, the endpoint's expectation and the core table are gone
      * and the saved slot is empty, so the restarted side neither starts a connection nor accepts the handshake when the peer reconnects. The saved peer does not come back and a rejoin is needed.
      * The dropped mark is not saved, so the drop text is not shown either.
      */
@@ -161,6 +182,49 @@ public class OnlineSignerRemovalTest {
                 assertNull(group(again).peerCertificate);assertTrue(again.endpoint().knownPeers().isEmpty());
                 assertFalse(p.a.endpoint().isEstablished(group(again).id()));
             }
+        }
+    }
+    static final String REPLACED="LAN_SIGNER_REMOVED_PEER_REPLACED";
+    /**
+     * 更新待ちへの差し替え（04 §4.5。2026-12-05 の利用者の決定）を、口まで通して確かめる。
+     * オンラインの段階 2 の出し直しは、出した証明書を名簿（管理ファイル）に保存し、更新待ち（{@code pendingRenewals}）には入れない（{@code onlineStageTwoKeepsBothSavedPeers} で確かめた）。
+     * そこで、M が N+2 を保存する直前に、M の保存の枠を出し直す前の A の証明書（戻した鍵の署名）に戻し、出し直した証明書を更新待ちとして入れる（試験で作る形）。
+     * 更新待ちは候補の一覧の管理者の署名で検査を通るので、捨てずにそれに差し替えて保存し、次の定期の処理で口の期待も替え、セッションも続く。
+     * <p>
+     * Checks the replacement with the pending renewal (04 §4.5, the user's decision of 2026-12-05) through to the endpoint.
+     * The online stage-2 reissue saves the issued certificate in the roster (the management file) and does not put it in the pending renewals ({@code pendingRenewals}) (checked by {@code onlineStageTwoKeepsBothSavedPeers}).
+     * So, just before M saves N+2, M's saved slot is put back to A's certificate from before the reissue (signed by the restored key) and the reissued certificate is put in as a pending renewal (a shape made by the test).
+     * The pending renewal passes the check under an administrator of the candidate list, so the peer is replaced with it instead of being dropped, the next periodic processing updates the endpoint's expectation, and the session continues.
+     */
+    @Test public void injectedPendingRenewalReplacesThePeerInsteadOfDroppingIt()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            long n=AdminRemovalWindowTest.restored(p);
+            byte[] restored=Crypto.ed25519Public(group(p.a).administratorSecret);
+            var old=group(p.m).peerCertificate;assertTrue(Crypto.equal(old.signer(),restored));
+            byte[] id=Crypto.blake2s(old.field(0));
+            var armed=new java.util.concurrent.atomic.AtomicBoolean(true);
+            var reissued=new java.util.concurrent.atomic.AtomicReference<AdminRecords.Record>();
+            // 最初の保存の候補（N+2）の直前に、枠を出し直す前の証明書へ戻し、出し直した証明書を更新待ちに入れる。
+            // Just before the first candidate save (N+2), puts the slot back to the certificate from before the reissue and puts the reissued certificate in the pending renewals.
+            p.m.disk.beforeCandidateSave=()->{
+                try{
+                    if(!armed.getAndSet(false)){return;}
+                    var g=group(p.m);var current=g.peerCertificate;
+                    assertNull(g.pendingRenewal(id));assertFalse(Crypto.equal(current.signer(),restored));
+                    reissued.set(current);g.peerCertificate=old;g.restoreRenewal(id,current.encode());
+                }catch(Exception e){throw new IllegalStateException(e);}
+            };
+            AdminRemovalWindowTest.confirmStageTwo(p);
+            LanProofRenewalTest.until(()->AdminRemovalWindowTest.version(p.m)==n+3,p.a,p.m);
+            LanProofRenewalTest.until(()->AdminRemovalWindowTest.version(p.a)==n+3,p.a,p.m);
+            AdminRemovalWindowTest.ticks(10,p.a,p.m);
+            p.m.disk.beforeCandidateSave=null;
+            assertNotNull("race",reissued.get());
+            keptPeer(p.m,restored);
+            assertArrayEquals(reissued.get().encode(),group(p.m).peerCertificate.encode());
+            assertNull(group(p.m).pendingRenewal(id));
+            assertEquals(1,AdminRemovalWindowTest.logs(p.m,REPLACED));
+            assertTrue(p.a.endpoint().isEstablished(group(p.m).id())&&p.m.endpoint().isEstablished(group(p.a).id()));
         }
     }
     /**

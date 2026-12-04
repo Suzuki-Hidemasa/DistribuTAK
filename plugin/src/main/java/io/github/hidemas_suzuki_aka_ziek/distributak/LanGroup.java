@@ -49,6 +49,9 @@ final class LanGroup implements AutoCloseable {
     // 署名者が一覧から外れたため、保存した相手を捨てたとき true（04 §4.5）。相手を保存し直すと false。
     // True when the saved peer was dropped because its signer left the list (04 §4.5). False again once a peer is saved.
     boolean signerRemovedPeerForgotten;
+    // 署名者が一覧から外れた保存の相手を、出し直した更新待ちへ差し替えて保存したとき true（04 §4.5）。口の期待を替えたら false に戻す。
+    // True when the saved peer whose signer left the list was replaced with its reissued pending renewal (04 §4.5). Back to false once the endpoint's expectation is updated.
+    boolean signerRemovedPeerReplaced;
     /**
      * 控えから戻した鍵の覚え（公開の値だけ。04 §8.1・state-v6-migration.md。2026-12-05 の利用者の決定）。
      * 段階 1 の保存で戻した鍵の公開鍵と公開の記録 2 件を入れ、その鍵を外す一覧の保存で「外した鍵」へ移す。
@@ -325,17 +328,25 @@ final class LanGroup implements AutoCloseable {
      * Version-6 encoding. memory is the restored-key memory to write (decided per save candidate, 04 §8.1). The in-memory memory is unchanged.
      */
     byte[] encodeSix(ManagementState candidate,long generation,byte[] digest,byte[] key,long version,boolean withoutPeer,RestoredMemory memory)throws IOException {
-        return encode(candidate,generation,digest,key,version,administratorSecret,withoutPeer,memory);
+        return encodeSix(candidate,generation,digest,key,version,withoutPeer,null,memory);
     }
-    byte[] encodeMembership(ManagementState candidate,long generation,byte[] digest,byte[] secret,boolean withoutPeer,RestoredMemory memory)throws IOException {
-        return encode(candidate,generation,digest,null,keyVersion,secret,withoutPeer,memory);
+    /**
+     * 版 6 の符号。withoutPeer で replacement があれば、保存した相手の枠にその証明書を同じ番地で書き、その相手の更新待ちは書かない（差し替え。04 §4.5）。メモリの相手は変えない。
+     * <p>
+     * Version-6 encoding. With withoutPeer and a replacement, that certificate is written in the saved peer's slot with the same address, and that peer's pending renewal is not written (replacement, 04 §4.5). The in-memory peer is unchanged.
+     */
+    byte[] encodeSix(ManagementState candidate,long generation,byte[] digest,byte[] key,long version,boolean withoutPeer,AdminRecords.Record replacement,RestoredMemory memory)throws IOException {
+        return encode(candidate,generation,digest,key,version,administratorSecret,withoutPeer,replacement,memory);
+    }
+    byte[] encodeMembership(ManagementState candidate,long generation,byte[] digest,byte[] secret,boolean withoutPeer,AdminRecords.Record replacement,RestoredMemory memory)throws IOException {
+        return encode(candidate,generation,digest,null,keyVersion,secret,withoutPeer,replacement,memory);
     }
     private byte[] encode(ManagementState candidate,long generation,byte[] digest,byte[] key,long version)throws IOException {
-        return encode(candidate,generation,digest,key,version,administratorSecret,false,restored);
+        return encode(candidate,generation,digest,key,version,administratorSecret,false,null,restored);
     }
-    private byte[] encode(ManagementState candidate,long generation,byte[] digest,byte[] key,long version,byte[] secret,boolean withoutPeer,RestoredMemory memory)throws IOException {
+    private byte[] encode(ManagementState candidate,long generation,byte[] digest,byte[] key,long version,byte[] secret,boolean withoutPeer,AdminRecords.Record replacement,RestoredMemory memory)throws IOException {
         validate(true,candidate!=null);
-        var peer=withoutPeer?null:peerCertificate;
+        var peer=withoutPeer?replacement:peerCertificate;
         String dropped=withoutPeer&&peerCertificate!=null?Hex.toHexString(Crypto.blake2s(peerCertificate.field(0))):null;
         try(var buffer=new WipingOutput();var out=new DataOutputStream(buffer)) {
             out.writeInt(candidate==null?5:6);out.writeInt(port);bytes(out,identitySecret);bytes(out,handshakeSecret);bytes(out,secret);
@@ -442,7 +453,18 @@ final class LanGroup implements AutoCloseable {
     void forgetSignerRemovedPeer(){
         if(peerCertificate==null)return;
         Crypto.wipe(removeRenewal(Crypto.blake2s(peerCertificate.field(0))));
-        peerCertificate=null;peerAddress=null;signerRemovedPeerForgotten=true;
+        peerCertificate=null;peerAddress=null;signerRemovedPeerForgotten=true;signerRemovedPeerReplaced=false;
+    }
+    /**
+     * 署名者が一覧から外れた保存の相手を、保存が確定したあとで、出し直した更新待ちの証明書へ差し替える（その更新待ちは消す。04 §4.5）。
+     * 番地は保つ。口の期待は、次の定期の処理で替える（{@link #signerRemovedPeerReplaced}）。
+     * <p>
+     * After the save is committed, replaces the saved peer whose signer left the list with its reissued pending renewal certificate, removing that pending renewal (04 §4.5).
+     * The address is kept. The endpoint's expectation is updated by the next periodic processing ({@link #signerRemovedPeerReplaced}).
+     */
+    void replaceSignerRemovedPeer(AdminRecords.Record certificate){
+        Crypto.wipe(removeRenewal(Crypto.blake2s(certificate.field(0))));
+        peerCertificate=certificate;retainPeerCertificatePermission();signerRemovedPeerForgotten=false;signerRemovedPeerReplaced=true;
     }
     boolean forgetRevokedPeer(){
         if(!revokedPeer())return false;

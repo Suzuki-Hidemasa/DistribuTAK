@@ -71,28 +71,108 @@ public class RemovedSignerPeerTest {
         }
     }
     /**
-     * 管理者の端末でも同じ。その相手の更新待ちの証明書も一緒に消す。
+     * 受ける側の管理者（B）: 保存した相手（A の署名）と、B が出し直した更新待ち（B の署名）を持つ。
      * <p>
-     * The same on an administrator's device. The peer's pending renewal certificate is removed with it.
+     * A receiving administrator (B): holds the saved peer (signed by A) and the pending renewal B reissued (signed by B).
      */
-    @Test public void receivingAdministratorAlsoDropsThePeersPendingRenewal()throws Exception{
+    static LanGroup administrator(RosterExchangeTest.Pair p,LanControllerHarness.Disk disk)throws Exception{return administrator(p,disk,false);}
+    /**
+     * delivery なら、更新待ちを配送の形（{@code publishDelivery} が保存する形。先頭が 0）で持つ。
+     * <p>
+     * With delivery, the pending renewal is held in the delivery form (the form {@code publishDelivery} saves; first byte 0).
+     */
+    static LanGroup administrator(RosterExchangeTest.Pair p,LanControllerHarness.Disk disk,boolean delivery)throws Exception{
+        // Pair の b は別の保存先の管理状態を持つので、版 5 の形から読み直した写しを使う。
+        // The Pair's b carries management state of another storage, so a copy re-read from the version-5 form is used.
+        var b=LanGroup.decode(p.b.encode(),p.wall,true);
+        try{
+            b.certificate=signedBy(b,b.identitySecret,b.handshakeSecret,StorageGroupTest.NOW+1,b.administratorSecret);
+            b.peerCertificate=p.a.certificate;b.peerAddress=ADDRESS;
+            var renewal=signedBy(b,p.a.identitySecret,p.a.handshakeSecret,p.a.certificate.issuedAt()+1,b.administratorSecret);
+            byte[] pending=delivery?RenewalMessage.delivery(RenewalMessage.request(b.peerCertificate,new byte[16],Crypto.ed25519Public(b.administratorSecret),
+                    RenewalMessage.Reason.AUTO_RENEWAL,null),renewal.encode()).pendingValue():renewal.encode();
+            b.rememberRenewal(p.a.id(),pending);
+            disk.enableSix();disk.save(b);return b;
+        }catch(Exception|AssertionError failure){b.close();throw failure;}
+    }
+    /**
+     * 自分が出した更新待ちを持つ管理者（04 §4.5）: 枠を替える前に N+2（A を外す一覧）が届く。
+     * 更新待ちは候補の一覧の管理者（B）の署名で検査を通るので、捨てずにそれに差し替えて保存する（2026-12-05 の利用者の決定）。更新待ちは消える。
+     * <p>
+     * An administrator holding a pending renewal it issued itself (04 §4.5): N+2 (the list without A) arrives before its slot is switched.
+     * The pending renewal passes the check under an administrator of the candidate list (B), so the peer is replaced with it instead of being dropped (the user's decision of 2026-12-05). The pending renewal is gone.
+     */
+    @Test public void receivingAdministratorReplacesThePeerWithAValidPendingRenewal()throws Exception{replaces(54324,false);}
+    /**
+     * 同じことを、配送の形の更新待ちで確かめる。
+     * <p>
+     * The same, with a pending renewal in the delivery form.
+     */
+    @Test public void receivingAdministratorReplacesThePeerWithADeliveryFormPendingRenewal()throws Exception{replaces(54330,true);}
+    static void replaces(int port,boolean delivery)throws Exception{
         try(var p=new RosterExchangeTest.Pair()){
-            var disk=new LanControllerHarness.Disk(54324);disk.enableSix();
-            // Pair の b は別の保存先の管理状態を持つので、版 5 の形から読み直した写しを使う。
-            // The Pair's b carries management state of another storage, so a copy re-read from the version-5 form is used.
-            try(var b=LanGroup.decode(p.b.encode(),p.wall,true)){
-                b.certificate=signedBy(b,b.identitySecret,b.handshakeSecret,StorageGroupTest.NOW+1,b.administratorSecret);
-                b.peerCertificate=p.a.certificate;b.peerAddress=ADDRESS;
-                byte[] peer=p.a.id();
-                var renewal=signedBy(b,p.a.identitySecret,p.a.handshakeSecret,p.a.certificate.issuedAt()+1,b.administratorSecret);
-                b.rememberRenewal(peer,renewal.encode());
-                disk.save(b);
+            var disk=new LanControllerHarness.Disk(port);
+            try(var b=administrator(p,disk,delivery)){
+                byte[] peer=p.a.id();var renewal=AdminRecords.decode(LanGroup.renewalCertificate(b.pendingRenewal(peer)));
+                long version=b.state.administrators().version();
                 assertTrue(coordinator(p,b).receiveAdministrators(withoutA(p),disk.persistenceHooks(b)));
+                assertEquals(version+1,b.state.administrators().version());
+                assertNotNull(b.peerCertificate);assertArrayEquals(renewal.encode(),b.peerCertificate.encode());assertEquals(ADDRESS,b.peerAddress);
+                assertNull(b.pendingRenewal(peer));assertFalse(b.signerRemovedPeerForgotten);assertTrue(b.signerRemovedPeerReplaced);
+                try(var loaded=disk.load(p.wall)){
+                    assertNotNull("peer",loaded.peerCertificate);assertArrayEquals(renewal.encode(),loaded.peerCertificate.encode());
+                    assertNull("renewal",loaded.pendingRenewal(peer));assertFalse("blocked",loaded.storageBlocked);
+                    assertTrue("administrator",loaded.isAdministrator());
+                }
+            }
+        }
+    }
+    /**
+     * 更新待ちが検査を通らない（ここでは A の失効）ときは、今までどおり捨て、その更新待ちも消す。検査は緩めない。
+     * <p>
+     * When the pending renewal fails the check (here A is revoked), the peer is dropped as before together with that pending renewal. The check is not relaxed.
+     */
+    @Test public void receivingAdministratorDropsThePeerWhenThePendingRenewalFailsTheCheck()throws Exception{
+        try(var p=new RosterExchangeTest.Pair()){
+            var disk=new LanControllerHarness.Disk(54328);
+            try(var b=administrator(p,disk)){
+                byte[] peer=p.a.id();
+                var revocations=AdminRecords.list(AdminRecords.Kind.REVOCATIONS,b.groupId,b.state.revocations().version()+1,StorageGroupTest.NOW,
+                        List.of(peer),p.b.administratorSecret);
+                // 失効した相手はメモリの検査に通らないので、受ける口は失効の前に作る。
+                // A revoked peer fails the in-memory check, so the receiver is made before the revocation.
+                var receiver=coordinator(p,b);
+                assertTrue(receiver.receiveRevocations(revocations,disk.persistenceHooks(b)));
+                assertNotNull(b.pendingRenewal(peer));
+                assertTrue(receiver.receiveAdministrators(withoutA(p),disk.persistenceHooks(b)));
                 assertNull(b.peerCertificate);assertNull(b.pendingRenewal(peer));
+                assertTrue(b.signerRemovedPeerForgotten);assertFalse(b.signerRemovedPeerReplaced);
                 try(var loaded=disk.load(p.wall)){
                     assertNull("peer",loaded.peerCertificate);assertNull("renewal",loaded.pendingRenewal(peer));assertFalse("blocked",loaded.storageBlocked);
-                    assertTrue("administrator",loaded.isAdministrator());
+                }
             }
+        }
+    }
+    /**
+     * 差し替える候補の保存が確定の前に失敗したら、メモリの相手・番地・更新待ちを残し、一覧も進めない。
+     * <p>
+     * If saving a replacing candidate fails before the commit, the in-memory peer, its address and the pending renewal stay and the list does not advance.
+     */
+    @Test public void failedReplacingSaveKeepsThePeerAndThePendingRenewal()throws Exception{
+        try(var p=new RosterExchangeTest.Pair()){
+            var disk=new LanControllerHarness.Disk(54329);
+            try(var b=administrator(p,disk)){
+                byte[] peer=p.a.id(),pending=b.pendingRenewal(peer);
+                long version=b.state.administrators().version();var certificate=b.peerCertificate;
+                disk.failSave=true;
+                assertFalse(coordinator(p,b).receiveAdministrators(withoutA(p),disk.persistenceHooks(b)));
+                assertSame(certificate,b.peerCertificate);assertEquals(ADDRESS,b.peerAddress);assertArrayEquals(pending,b.pendingRenewal(peer));
+                assertFalse(b.signerRemovedPeerForgotten);assertFalse(b.signerRemovedPeerReplaced);assertEquals(version,b.state.administrators().version());
+                disk.failSave=false;
+                try(var loaded=disk.load(p.wall)){
+                    assertArrayEquals(certificate.encode(),loaded.peerCertificate.encode());assertArrayEquals(pending,loaded.pendingRenewal(peer));
+                    assertEquals(version,loaded.state.administrators().version());
+                }
             }
         }
     }
