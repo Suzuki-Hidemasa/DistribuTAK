@@ -1360,7 +1360,12 @@ final class LanController implements AutoCloseable {
         // Cancel OFFER_WAIT at the same deadline as the core possession-proof hold; no resend and no cancel message (04 §4.5).
         if(managementPending!=null&&managementPending.step==ManagementStep.OFFER_WAIT
                 &&offerExpired(managementPending.offerBegan,runtime.nanos.getAsLong())){cancelPreparation();message=OFFER_EXPIRED;}
-        if(managementPending!=null&&!managementCurrent(managementPending))cancelPreparation();
+        // 確認の条件が変わったら取り消す。OFFER_WAIT のときは期限切れと同じ固定文を出す。ほかの段階は文を出さない（04 §4.5）。
+        // Cancel when the confirmation conditions changed; show the same fixed text as the deadline for OFFER_WAIT, and no text for other steps (04 §4.5).
+        if(managementPending!=null&&!managementCurrent(managementPending)){
+            boolean offerWait=managementPending.step==ManagementStep.OFFER_WAIT;
+            cancelPreparation();if(offerWait)message=OFFER_EXPIRED;
+        }
         pollNaming();
         pollPreparation();
         if(persistence!=null&&persistence.state()==CorePersistenceCoordinator.State.STORAGE_FAILED){

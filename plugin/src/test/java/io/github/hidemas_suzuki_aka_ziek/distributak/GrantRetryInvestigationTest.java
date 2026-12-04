@@ -146,6 +146,19 @@ public class GrantRetryInvestigationTest {
             assertCancelled(p);
         }
     }
+    // 600 秒より前でも、相手が黙って対象のセッションが切れれば、既存の照合で待ちを取り消し、同じ固定文を出して busy を解く。
+    // Even before 600 s, if the peer stays silent and the target session ends, the existing check cancels the wait, shows the same fixed text and clears busy.
+    @Test public void offerWaitCancelledBySessionCheckShowsFixedText()throws Exception{
+        try(var p=new UnknownOnlineTest.Pair()){
+            Object waiting=offerWait(p);
+            long began=(long)LanControllerHarness.field(waiting,"offerBegan");
+            // 管理者側の時計だけを 10 秒ずつ 200 秒進める。相手は動かさないので、握手のやり直しは終わらず、セッションは切れる。
+            // Advance only the administrator's clock by 10 s steps up to 200 s; the peer does not run, so no rehandshake completes and the session ends.
+            for(int i=0;i<20&&LanControllerHarness.field(p.a.controller,"managementPending")!=null;i++){p.a.offset.addAndGet(10_000_000_000L);p.a.tick();}
+            assertTrue(now(p)-began<GroupAdministration.PENDING_NANOS);
+            assertCancelled(p);
+        }
+    }
     // 期限内に所持証明が届けば付与し、期限切れの文は出さない。
     // A possession proof within the deadline grants, without the expired text.
     @Test public void keyProofWithinDeadlineGrants()throws Exception{
