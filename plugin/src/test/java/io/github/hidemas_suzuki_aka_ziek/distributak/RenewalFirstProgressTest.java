@@ -126,8 +126,19 @@ public class RenewalFirstProgressTest {
             byte[] a=LanBehaviourWiringTest.group(admin).id(),m=LanBehaviourWiringTest.group(member).id();
             LanProofRenewalTest.until(()->admin.endpoint().isEstablished(m)&&member.endpoint().isEstablished(a),admin,member);
             // 既存の確立した接続でメンバーのFIRSTを1回通し、送り手を固定する。
+            // 最初のセッションをメンバーが始めていると、送り手の条件は start の前から成り立つ。
+            // そのため、新しいセッションに替わり、両側で同じになるまで待つ。待たないと、答えの来ていない FIRST が
+            // 下の 10 秒で再送され、試験が落ちる（負荷の高い全体実行で起きた）。
+            // If the member initiated the first session, the initiator condition already holds before start.
+            // So wait until the session has changed to a new one that is the same on both sides. Otherwise the unanswered FIRST
+            // is resent during the 10 seconds below and the test fails (seen in heavily loaded full runs).
+            byte[] before=member.endpoint().sessionId(a);
             member.offset.addAndGet(5_000_000_000L);member.endpoint().start(a);
-            LanProofRenewalTest.until(()->initiator(member.endpoint(),a)&&!initiator(admin.endpoint(),m),admin,member);
+            LanProofRenewalTest.until(()->{
+                byte[] current=member.endpoint().sessionId(a);
+                return current!=null&&!Arrays.equals(before,current)&&Arrays.equals(current,admin.endpoint().sessionId(m))
+                        &&initiator(member.endpoint(),a)&&!initiator(admin.endpoint(),m);
+            },admin,member);
             var tap=new FirstTap(member.endpoint(),false);byte[] session=member.endpoint().sessionId(a);
             member.offset.addAndGet(10_000_000_000L);admin.offset.addAndGet(10_000_000_000L);
             for(int i=0;i<5;i++){endpointTick(member);endpointTick(admin);}
