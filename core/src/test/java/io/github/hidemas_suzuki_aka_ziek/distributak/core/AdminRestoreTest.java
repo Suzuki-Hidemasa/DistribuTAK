@@ -371,4 +371,24 @@ class AdminRestoreTest {
                 assertEquals(NOW+io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.DhtLimits.RECORD_LIFETIME_MILLIS,record.expiresAt());
         }
     }
+    /**
+     * 手元の最新の一覧がすでに上限（{@link AdminRecords#MAX_ENTRIES}）のときは、新しい鍵を足せないので断り、控えは閉じる。断る文に秘密は入れない。
+     * <p>
+     * When the latest local list is already at the limit ({@link AdminRecords#MAX_ENTRIES}), a new key cannot be added, so it is refused and the backup is closed. The message contains no secret.
+     */
+    @Test void aListAtTheLimitIsRejectedAndTheBackupIsClosed() {
+        var bindings=new ArrayList<AdminBinding>();
+        bindings.add(bound(adminA,identityA));
+        for(int i=1;bindings.size()<AdminRecords.MAX_ENTRIES;i++) {
+            byte[] key=new byte[32];key[0]=(byte)0xff;key[1]=(byte)(i>>>16);key[2]=(byte)(i>>>8);key[3]=(byte)i;
+            bindings.add(AdminBinding.unknown(key));
+        }
+        var b=device(bindings,adminA);
+        assertEquals(AdminRecords.MAX_ENTRIES,b.administrators().entries().size());
+        var backup=backupOfA(b);
+        var error=assertThrows(IllegalArgumentException.class,()->restoreOnB(b,backup));
+        assertTrue(error.getMessage().contains("上限"),"limit message");assertFalse(error.getMessage().contains("="));
+        assertThrows(IllegalStateException.class,backup::administratorSecret);
+        assertEquals(0,b.administrators().version());
+    }
 }

@@ -94,14 +94,14 @@ public final class AdminKeyBackup implements AutoCloseable {
     }
 
     /**
-     * 管理者の秘密の鍵の写し。呼び手が使い終わったら消す。
+     * 管理者の秘密の鍵の写し。控えは閉じない。呼び手が使い終わったら消す。パッケージの外（プラグイン）からは呼べない。戻すときは {@link #takeSecret} を使う。
      * <p>
-     * A copy of the administrator secret key. The caller wipes it when done.
+     * A copy of the administrator secret key. The backup is not closed. The caller wipes it when done. It cannot be called from outside the package (the plugin). Use {@link #takeSecret} to restore.
      *
      * @return 秘密の鍵 32 バイト。The 32-byte secret key.
      * @throws IllegalStateException 閉じたあと。After close.
      */
-    public synchronized byte[] administratorSecret() {
+    synchronized byte[] administratorSecret() {
         if(closed) throw new IllegalStateException("管理者の鍵の控えは閉じています");
         return secret.clone();
     }
