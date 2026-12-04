@@ -265,6 +265,80 @@ public class LanBothCertificatesExpiredTest {
     }
 
     /**
+     * 管理者が動き続け、口を開けたままメンバーの枠が切れた場合（常時動かす管理者での「両方切れ」の代表の形）。
+     * 口を開けた時点で枠が有効なので、核の表に相手が入り、切れたあとも invalid で残る。入り直しの招待を出すときに
+     * 口を作り直して表から外すので、管理者から始める握手で通信が戻る（04 §4.4）。
+     * <p>
+     * The administrator keeps running and the member's slot expires while the endpoint stays open (the typical
+     * "both expired" shape with an always-on administrator). The slot was valid when the endpoint opened, so the peer
+     * entered the core table and stays there as invalid after expiry. Showing the rejoin invitation recreates the endpoint
+     * and drops it from the table, so the administrator-started handshake restores communication (04 §4.4).
+     */
+    @Test public void administratorRunningSinceBeforeExpiryRestoresCommunication()throws Exception {
+        var disks=bothExpiredPair();byte[][] id=ids(disks);byte[] adminId=id[0],memberId=id[1];
+        var time=new LanAdministratorCertificateTest.Time();
+        try(var admin=new LanControllerHarness(disks[0],CotPort.NONE,time)){
+            // 口を開けた時点では枠が有効なので、相手は核の表に入る。
+            // The slot is valid when the endpoint opens, so the peer enters the core table.
+            var before=LanAdministratorCertificateTest.sessions(admin);
+            assertNotNull(before.peerCertificate(memberId));
+            // 時計を進めて枠を切らす。相手は invalid のまま表に残る。
+            // Advance the clock to expire the slot. The peer stays in the table as invalid.
+            time.millis=NOW;before.refresh();
+            assertNull(before.peerCertificate(memberId));
+            assertEquals(1,peers(before).size());
+            try(var member=new LanControllerHarness(disks[1])){
+                assertTrue(member.ui.last.rejoin);
+                member.beginJoin(admin);
+                LanControllerHarness.until(()->!member.ui.last.busy&&member.ui.last.running,admin,member);
+                // 招待を出すときに口を作り直したので、新しい口の表に期限切れの相手はいない。
+                // The endpoint was recreated when the invitation was shown, so the new table has no expired peer.
+                assertNotSame(before,LanAdministratorCertificateTest.sessions(admin));
+                assertTrue(peers(LanAdministratorCertificateTest.sessions(admin)).isEmpty());
+                assertNotNull(plan(admin));
+                admin.offset.addAndGet(SessionManager.RETRY_NANOS);member.offset.addAndGet(SessionManager.RETRY_NANOS);
+                LanControllerHarness.until(()->admin.endpoint().isEstablished(memberId)&&member.endpoint().isEstablished(adminId),admin,member);
+                assertTrue(admin.logs.contains("LAN_REJOIN_ADMIN_START"));
+                bothSavedNewCertificates(disks,admin,member);
+            }
+        }
+    }
+    static java.util.Map<?,?> peers(SessionManager sessions)throws Exception{return (java.util.Map<?,?>)LanControllerHarness.field(sessions,"peers");}
+
+    /**
+     * 核が断る（{@link SecurityException}）と予定が止まることの結合の試験。招待を出したときは枠が有効だった（口を作り直さない）が、
+     * 返事までに切れて表に invalid で残った場合で確かめる。今の限界の記録でもある（04 §4.4）。
+     * <p>
+     * An integration test that the plan stops when the core refuses ({@link SecurityException}). It uses the case where the
+     * slot was still valid when the invitation was shown (the endpoint is not recreated) but expired before the reply and
+     * stayed in the table as invalid. This also records a current limitation (04 §4.4).
+     */
+    @Test public void coreRefusalStopsPlan()throws Exception {
+        var disks=bothExpiredPair();byte[][] id=ids(disks);byte[] memberId=id[1];
+        var time=new LanAdministratorCertificateTest.Time();
+        try(var admin=new LanControllerHarness(disks[0],CotPort.NONE,time)){
+            var endpoint=admin.endpoint();
+            assertNotNull(LanAdministratorCertificateTest.sessions(admin).peerCertificate(memberId));
+            // 枠が有効な間に「相手を入り直させる」で招待を出す。口は作り直さない。
+            // Show the invitation with "make the peer rejoin" while the slot is valid. The endpoint is not recreated.
+            var invitation=admin.rejoinInvitation();
+            assertSame(endpoint,admin.endpoint());
+            time.millis=NOW;
+            try(var member=new LanControllerHarness(disks[1])){
+                member.controller.join(invitation,member.controller.ticket());member.drain();
+                LanControllerHarness.until(()->!member.ui.last.busy&&member.ui.last.running,admin,member);
+                assertNotNull(plan(admin));
+                // 最初の試みで核が断り、予定はすぐ消える。
+                // The core refuses the first attempt, and the plan is gone at once.
+                admin.offset.addAndGet(SessionManager.RETRY_NANOS);admin.tick();
+                assertTrue(admin.logs.contains("LAN_REJOIN_ADMIN_START"));
+                assertNull(plan(admin));
+                assertFalse(admin.endpoint().isEstablished(memberId));
+            }
+        }
+    }
+
+    /**
      * 新しく入るメンバーには、管理者から始める予定を作らない（今までどおりメンバーから始める）。
      * <p>
      * No administrator start is planned for a newly joining member (the member starts as before).

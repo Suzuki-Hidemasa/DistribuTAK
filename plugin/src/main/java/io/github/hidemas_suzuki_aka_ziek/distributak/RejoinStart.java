@@ -32,9 +32,9 @@ final class RejoinStart implements AutoCloseable {
      */
     interface Starter {
         /**
-         * 1 通目を送る。引数の配列は呼び出しのあとで消す。
+         * 1 通目を送る。引数の配列は呼び出しごとの写しで、呼び出しのあとも消さない（核が握手の検査に使い続けるため）。
          * <p>
-         * Sends the first message. The argument arrays are wiped after the call.
+         * Sends the first message. The argument arrays are per-call copies and are not wiped after the call (the core keeps using them for the handshake check).
          *
          * @param peer 相手の番号。The peer's node ID.
          * @param handshake 相手の握手の公開鍵。The peer's handshake public key.
@@ -130,11 +130,14 @@ final class RejoinStart implements AutoCloseable {
         if(expired(now))return false;
         if(!due(now))return true;
         sent=true;last=now;
-        byte[] id=peer.clone(),key=handshake.clone();
-        try{starter.start(id,key,address);return true;}
+        // 渡した写しは消さない。核は握手の検査（2 通目の身元と鍵の照合）のために、渡された配列をそのまま持ち続ける。
+        // 消すと 2 通目の照合が 0 の配列と比べることになり、必ず断られる。番号と公開鍵は秘密ではない。
+        // Do not wipe the copies handed over. The core keeps the given arrays as they are for the handshake check
+        // (matching the identity and key of the second message). Wiping them makes that check compare against zeros, so it always refuses.
+        // The node ID and the public key are not secrets.
+        try{starter.start(peer.clone(),handshake.clone(),address);return true;}
         catch(SecurityException refused){return false;}
         catch(RuntimeException waiting){return true;}
-        finally{Crypto.wipe(id);Crypto.wipe(key);}
     }
 
     /**

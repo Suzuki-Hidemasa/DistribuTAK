@@ -40,6 +40,22 @@ public class RejoinStartTest {
     }
 
     /**
+     * 渡した配列は、呼び出しのあとも消さない。核は握手の検査のために、渡された配列をそのまま持ち続けるため
+     * （消すと 2 通目の照合が必ず断られる）。
+     * <p>
+     * The arrays handed over are not wiped after the call, because the core keeps the given arrays as they are for the
+     * handshake check (wiping them makes the second message's check always refuse).
+     */
+    @Test public void handedArraysStayIntactAfterTheCall(){
+        List<byte[]> held=new ArrayList<>();
+        try(var plan=RejoinStart.issued(key(1),key(1),key(2),ADDRESS,T0)){
+            assertTrue(plan.poll(T0+RETRY,(peer,handshake,address)->{held.add(peer);held.add(handshake);}));
+            assertArrayEquals(Crypto.blake2s(key(1)),held.get(0));
+            assertArrayEquals(key(2),held.get(1));
+        }
+    }
+
+    /**
      * 入り直しでないとき・発行した身元が求めた身元と違うとき・鍵の長さが違うときは、予定を作らない。
      * <p>
      * No plan is made when it is not a rejoin, when the issued identity differs from the identity that asked, or when a key length is wrong.

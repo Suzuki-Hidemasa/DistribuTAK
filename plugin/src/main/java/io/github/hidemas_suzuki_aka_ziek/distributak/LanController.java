@@ -427,6 +427,9 @@ final class LanController implements AutoCloseable {
         SessionManager sessions=null;
         try {
             sessions=group.sessions(clock,runtime.nanos);
+            // 相手の枠が有効なら、核の表に入った（04 §4.4。あとで切れても表に残る）。
+            // When the peer's slot is valid, it entered the core table (04 §4.4; it stays there even after it expires).
+            peerInCore=group.peerCertificate!=null&&sessions.peerCertificate(Crypto.blake2s(group.peerCertificate.field(0)))!=null;
             managementClock=new MonotonicClock(runtime.nanos);
             managementUnion=new RevocationUnion(group.groupId,new AdminStateTrust(group.state));
             persistence=new CorePersistenceCoordinator(group.state,sessions,managementUnion,
@@ -559,6 +562,14 @@ final class LanController implements AutoCloseable {
         if(endpoint==null)openMember();
         if(invitation!=null){
             // 登録を取り替える前にjoinの作業も止め、古いproviderの秘密を消す。
+            openMember();
+        }else if(peerInCore&&group.peerCertificate!=null
+                &&group.state.localCertificateReason(group.peerCertificate,group.peerCertificate.field(1))==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_EXPIRED){
+            // 相手の枠が切れても、核の表には無効の印で残り、入り直しのあとに管理者から始める 1 通目を核が断る。
+            // 口を作り直して、期限切れの相手を表から外す（04 §4.4。ほかのセッションも一度切れる）。
+            // Even after the peer's slot expires, the core table keeps it marked invalid, and the core refuses the
+            // administrator-started first message after the rejoin. Recreate the endpoint to drop the expired peer from
+            // the table (04 §4.4; other sessions also drop once).
             openMember();
         }
         if(preparation!=null)throw new Unavailable("確認中の操作を終えてください");
@@ -1124,7 +1135,7 @@ final class LanController implements AutoCloseable {
                         log("LAN_MEMBER_ISSUED");main.accept(()->{if(!stopped)ui.hideSensitive();});publish();return;
                     }
                     savePeer(joined.certificate(),joined.address());
-                    endpoint.rememberPeer(group.peerCertificate);endpoint.setPeerAddress(Crypto.blake2s(group.peerCertificate.field(0)),group.peerAddress);
+                    endpoint.rememberPeer(group.peerCertificate);peerInCore=true;endpoint.setPeerAddress(Crypto.blake2s(group.peerCertificate.field(0)),group.peerAddress);
                     message="相手の加入を認めました。接続するを押してください";log("LAN_MEMBER_ISSUED");
                     main.accept(()->{if(!stopped)ui.hideSensitive();});publish();
                 }catch(Exception e){fail("相手の記録を保存できません。通信を停止しました");}
@@ -1372,7 +1383,7 @@ final class LanController implements AutoCloseable {
                     long epoch=generation.get();main.accept(()->{if(!stopped&&epoch==generation.get())runtime.cot.reconnected();});
                     message="セッションが確立しました";log("LAN_ESTABLISHED elapsedMs="+(connectBegan==0?0:runtime.millis()-connectBegan));
                 }
-                if(current){reconnect.established();keyMissed=false;}
+                if(current){reconnect.established();keyMissed=false;peerInCore=true;}
                 else if(established)reconnect.retry(runtime.nanos.getAsLong());
                 if(!current&&reconnect.due(runtime.nanos.getAsLong()))startPeer();
                 established=current;
@@ -1566,6 +1577,15 @@ final class LanController implements AutoCloseable {
      */
     private RejoinStart rejoinStart;
     /**
+     * 今の口の核の表に、保存した相手（{@code group.peerCertificate}）が入っているかもしれないか。
+     * 枠が有効なまま口を開けたとき・加入で覚えたとき・セッションができたときに true にし、口を閉じると false にする。
+     * <p>
+     * Whether the current endpoint's core table may hold the saved peer ({@code group.peerCertificate}).
+     * Set to true when the endpoint opens with a valid slot, when the peer is remembered on joining, or when a session
+     * is established; set to false when the endpoint closes.
+     */
+    private boolean peerInCore;
+    /**
      * 入り直しの返事のあとの、管理者から始める握手の予定を置き換える（04 §4.4、DTAK-26 の案 (1)）。
      * <p>
      * Replaces the plan for the administrator-started handshake after a rejoin reply (04 §4.4, DTAK-26 option (1)).
@@ -1644,7 +1664,7 @@ final class LanController implements AutoCloseable {
         for(var entry:memberFirst.values())Crypto.wipe(entry.session);memberFirst.clear();
         // 入り直しのあとの管理者の始動の予定もメモリから消す。
         // Also wipe the plan for the administrator start after a rejoin from memory.
-        planRejoinStart(null);
+        planRejoinStart(null);peerInCore=false;
         for(byte[] session:deliverySessions.values())Crypto.wipe(session);deliverySessions.clear();
         // callbackは同じworkerへキューを置くだけなので、ここからcloseを待てる。
         generation.incrementAndGet();
