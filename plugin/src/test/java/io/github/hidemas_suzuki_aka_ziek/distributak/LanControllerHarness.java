@@ -42,7 +42,11 @@ final class LanControllerHarness implements AutoCloseable {
         public void hideManagementConfirmation(){confirmation=null;}
         public void render(LanController.Status status){renders++;if(failRender)throw new IllegalStateException("private UI detail");last=status;statusTexts.add(status.text);}
         public void qr(byte[] image){transferred=image;if(failQr)throw new IllegalStateException("private QR detail");qrs++;sensitive=true;Crypto.wipe(pixels);pixels=image.clone();Crypto.wipe(image);}
-        public void hideSensitive(){hides++;epoch++;sensitive=false;Crypto.wipe(pixels);pixels=null;if(failHide)throw new IllegalStateException("private cleanup detail");}
+        // 管理者の鍵の控えの QR の画素（04 §8.1）。
+        // Pixels of the administrator key backup QR code (04 §8.1).
+        byte[] backupPixels;int backups;
+        public void adminBackupQr(byte[] image){backups++;sensitive=true;Crypto.wipe(backupPixels);backupPixels=image.clone();Crypto.wipe(image);}
+        public void hideSensitive(){hides++;epoch++;sensitive=false;Crypto.wipe(pixels);pixels=null;Crypto.wipe(backupPixels);backupPixels=null;if(failHide)throw new IllegalStateException("private cleanup detail");}
         public long screenEpoch(){return epoch;}
         public boolean foreground(){return front;}
         void hide(){front=false;hideSensitive();}

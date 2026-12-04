@@ -31,6 +31,14 @@ final class LanController implements AutoCloseable {
         default void namingWait(Object token){}
         default void inputLabel(Object token){}
         default void chooseManagement(Object token,String title,List<NamedChoice> choices){}
+        /**
+         * 管理者の鍵の控えの QR を、注意の文と一緒に秘密の窓へ出す（04 §8.1）。画素は受け取った側が消す。
+         * <p>
+         * Shows the administrator key backup QR code with the notices in a secure window (04 §8.1). The receiver wipes the pixels.
+         *
+         * @param pixels QR の画素。The QR pixels.
+         */
+        default void adminBackupQr(byte[] pixels){Crypto.wipe(pixels);}
     }
     static final class Ticket {
         final long screen,network,revision;final LanRuntime.Link link;
@@ -45,6 +53,15 @@ final class LanController implements AutoCloseable {
         int unknown;
         boolean operationsReady=true;
         boolean managementAdmin;
+        // 管理者の鍵の控えを出せるか（自分が管理者のとき。04 §8.1）。
+        // Whether the administrator key backup can be shown (when this device is an administrator, 04 §8.1).
+        boolean backup;
+        // 管理者の鍵の控えから戻せるか（すでにメンバーで、管理者でなく、管理の DHT が動いているとき。04 §8.1）。
+        // Whether restoring from the administrator key backup is possible (a member that is not an administrator, with the management DHT running, 04 §8.1).
+        boolean restore;
+        // 段階 2 へ進むを押せるか（04 §8.1）。
+        // Whether "proceed to stage 2" can be pressed (04 §8.1).
+        boolean stageTwo;
         /** 画面の「DHTを探し直す」ボタンを押せるか（DHT が動いているとき）。 */
         final boolean dht;
         Status(String text,boolean ready,boolean wifi,boolean member,boolean admin,boolean busy,boolean running,boolean erased,boolean erasing,int port,boolean rejoin,boolean reinvite){
@@ -611,6 +628,138 @@ final class LanController implements AutoCloseable {
             message="招待QRを準備しました";
         }finally{Crypto.wipe(totp);Crypto.wipe(pixels);}
     }
+    // 控えから戻せないときの固定文（04 §8.1）。断った理由は出さない。
+    // Fixed text when restoring from the backup is refused (04 §8.1). The reason is not shown.
+    static final String RESTORE_UNAVAILABLE="管理者の鍵の控えから戻せません";
+    // 段階 1 で戻した鍵が外側に署名した記録（公開の値）。DHT を張り直しても出し続ける（04 §8.1）。
+    // Records whose outer layer the restored key signed in stage 1 (public values). Kept across DHT restarts (04 §8.1).
+    private List<io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.ManagedDhtRecord> restoredRecords=List.of();
+    // 戻した鍵の公開鍵。段階 2 で外す（04 §8.1）。
+    // The restored key's public key, removed in stage 2 (04 §8.1).
+    private byte[] restoredKey;
+    /**
+     * 管理者の鍵の控えから管理者の席を戻す（第14段の段階 1。04 §8.1）。核の {@link AdminRestore#prepare} が版 N+1 と記録を作り、
+     * 新しい鍵の秘密と N+1 を 1 回の保存に入れてから状態に入れ、そのあとで記録を出す（先に出して落ちると席を失うため）。
+     * 成功しても失敗しても、捨てられても控えは閉じる。断る文に理由と中身を入れない。
+     * <p>
+     * Restores the administrator seat from the administrator key backup (stage 1 of stage 14, 04 §8.1). The core {@link AdminRestore#prepare} makes version N+1 and the records;
+     * the new key's secret and N+1 go into one save before the state takes them, and only then are the records published (publishing first and then failing would lose the seat).
+     * The backup is closed on success, on failure and when the task is discarded. Rejection texts contain neither the reason nor the content.
+     *
+     * @param backup カメラで読んだ控え。ここで閉じる。The backup read by the camera. It is closed here.
+     * @param ticket 読んだ画面の札。The ticket of the screen that read it.
+     */
+    void restoreAdministrator(AdminKeyBackup backup,Ticket ticket){submit(()->{
+        try{
+            requireTicket(ticket);requireReady();requireGroup();
+            if(group==null||group.isAdministrator()||endpoint==null||managedSessions==null||!managementActive()||preparation!=null
+                    ||managementPending!=null||outboundAdministration!=null||group.certificate.format()!=2
+                    ||!permits(CorePersistenceCoordinator.Operation.ADMINISTRATION))throw new Unavailable(RESTORE_UNAVAILABLE);
+            byte[] key=backup.administratorKey();
+            AdminRestore.Result result;
+            try{result=AdminRestore.prepare(backup,group.state,group.certificate,group.identitySecret,random);}
+            catch(RuntimeException refused){throw new Unavailable(RESTORE_UNAVAILABLE);}
+            try(result){saveRestored(result,key);}
+        }finally{backup.close();}
+    },backup::close);}
+    // 段階 2 の前に名簿を埋める待ちの上限（仮に 600 秒。04 §8.1 の利用者の決定）。過ぎたら押すよう促す。自動では進めない。
+    // Upper bound of the wait to fill the directory before stage 2 (provisionally 600 s, the user's decision in 04 §8.1). After it, the screen prompts a press; it does not proceed automatically.
+    static final long STAGE_TWO_WAIT_NANOS=600_000_000_000L;
+    private long restoredAt;
+    private boolean stageTwo;
+    /**
+     * 段階 2 を始める（04 §8.1）。既存の「管理者を外す」手順で、戻した鍵を外す N+2 の確認へ進む。確かめて進むと、N+2 のすぐあとに N+3 を出す。
+     * <p>
+     * Starts stage 2 (04 §8.1). With the existing "remove an administrator" procedure, it moves to the confirmation of N+2, which removes the restored key. After confirmation, N+3 is published right after N+2.
+     *
+     * @param ticket 押した画面の札。The ticket of the screen that was pressed.
+     */
+    void beginStageTwo(Ticket ticket){submit(()->{
+        requireTicket(ticket);requireReady();requireGroup();
+        if(restoredKey==null||group==null||!group.isAdministrator()||endpoint==null||managedSessions==null||!managementActive()
+                ||preparation!=null||managementPending!=null||!group.state.administrators().hasEntry(restoredKey))throw new Unavailable("今は段階 2 へ進めません");
+        beginPreparation(ticket,0,false,List.of(restoredKey.clone()),false);
+        stageTwo=true;Object token=confirmation;int online=preparation.preparation.incomplete();
+        String text="戻した鍵を管理者から外し、続けて次の版を出します。\n接続中で切り替えを待つ相手: "+online+" 件。名簿に無い相手は、あとで入り直しが要ります。";
+        main.accept(()->{if(confirmation==token&&accepts(ticket))ui.confirmManagement(token,"段階 2 へ進みますか",text);});
+    });}
+    // N+2 のすぐあとに、対応を変えずに版だけを進めた N+3 を出す（04 §8.1 の利用者の決定）。
+    // Right after N+2, publish N+3, which only advances the version without changing bindings (the user's decision in 04 §8.1).
+    private void advanceAfterStageTwo()throws Exception{
+        restoredKey=null;restoredRecords=List.of();
+        try(var service=administration()){
+            var candidate=service.advanceVersion();boolean[] saved={false};long before=group.saveSeq;
+            try{synchronized(managedSessions){saving(()->{
+                service.persist(candidate,snapshot->{store.persistenceHooks(group).save(snapshot);saved[0]=true;},value->{});return null;
+            });}}
+            catch(Exception failure){
+                if(saved[0]||group.saveSeq>before)stopCommittedPreparation();else message="戻した鍵は外しました。次の版を出せませんでした";
+                return;
+            }
+        }
+        log("LAN_ADMIN_RESTORE_COMPLETED");message="戻した鍵を外し、次の版も出しました";
+    }
+    private String stageTwoText(){
+        if(restoredKey==null||endpoint==null||managedSessions==null)return "";
+        int peers=0;for(var peer:endpoint.knownPeers())if(managedSessions.verifiedSession(Crypto.blake2s(peer.certificate().field(0)))!=null)peers++;
+        long waited=runtime.nanos.getAsLong()-restoredAt;
+        return "\n段階 2 を待っています。名簿に載せられる接続中の相手: "+peers+" 件"
+                +(waited<0||waited>=STAGE_TWO_WAIT_NANOS?"\n待ちの上限（600 秒）を過ぎました。段階 2 へ進むを押してください":"");
+    }
+    private void saveRestored(AdminRestore.Result result,byte[] key)throws Exception{
+        var service=incoming();boolean[] saved={false};long before=group.saveSeq;
+        try{
+            var candidate=service.received(result.administrators(),group.state.revocations());
+            // 新しい鍵の秘密と N+1 を同じ保存に入れる。状態に入れるのは保存のあと（AdminState.applyCandidate）。
+            // Put the new key's secret and N+1 in the same save. The state takes them only after the save (AdminState.applyCandidate).
+            synchronized(managedSessions){saving(()->{
+                service.persist(candidate,snapshot->{
+                    byte[] secret=result.newAdministratorSecret();
+                    try{store.saveMembership(group,snapshot,secret);saved[0]=true;}
+                    catch(Exception failure){throw new IllegalStateException("戻しを保存できません");}
+                    finally{Crypto.wipe(secret);}
+                },value->{});return null;
+            });}
+        }catch(Exception failure){
+            if(saved[0]||group.saveSeq>before){committedNotApplied=true;storageStopped=true;reconnect.stop();throw new IllegalStateException("戻しを完了できません");}
+            throw new Unavailable(RESTORE_UNAVAILABLE);
+        }
+        Crypto.wipe(group.administratorSecret);group.administratorSecret=result.newAdministratorSecret();
+        // 一般メンバーとして作った管理操作を捨て、新しい鍵で作り直させる。
+        // Drop the administration made as an ordinary member so that it is rebuilt with the new key.
+        clearAdministration();
+        restoredRecords=List.of(result.latestRecord(),result.historyRecord());restoredKey=key.clone();restoredAt=runtime.nanos.getAsLong();
+        refreshManagement=true;log("LAN_ADMIN_RESTORED");
+        message="管理者の鍵を戻しました。名簿がそろったら、段階 2 へ進むを押してください";
+    }
+    // 控えを出せないときの固定文（04 §8.1）。
+    // Fixed text when the backup cannot be shown (04 §8.1).
+    static final String BACKUP_UNAVAILABLE="管理者の鍵の控えを出せません";
+    /**
+     * 管理者の鍵の控えを QR の画素にして、秘密の窓へ出す（第14段。04 §8.1）。出せるのは一覧に BOUND で載る自分の鍵だけ（核の {@link AdminKeyBackup#export}）。
+     * 控えの文字列はこのメソッドの中だけで使い、記録・状態の文・main には画素だけを渡す。
+     * <p>
+     * Turns the administrator key backup into QR pixels and shows it in a secure window (stage 14, 04 §8.1). Only one's own key listed as BOUND can be exported (core {@link AdminKeyBackup#export}).
+     * The backup string is used only inside this method, and only the pixels reach the log, the status text and main.
+     *
+     * @param ticket 押した画面の札。The ticket of the screen that was pressed.
+     * @param imageSide 画像の一辺。The side of the image.
+     */
+    void showAdminBackup(Ticket ticket,int imageSide){submit(()->{
+        requireTicket(ticket);requireReady();requireGroup();
+        if(group==null||!group.isAdministrator())throw new Unavailable(BACKUP_UNAVAILABLE);
+        byte[] pixels;
+        try{pixels=InvitationQr.encodeText(AdminKeyBackup.export(group.administratorSecret,group.state.administrators(),group.id()),imageSide);}
+        catch(IllegalArgumentException|com.google.zxing.WriterException refused){throw new Unavailable(BACKUP_UNAVAILABLE);}
+        long epoch=generation.get();
+        main.accept(()->{
+            try{
+                if(stopped||epoch!=generation.get()||!accepts(ticket))return;
+                ui.adminBackupQr(pixels);log("LAN_ADMIN_BACKUP_SHOWN");
+            }finally{Crypto.wipe(pixels);}
+        });
+        message="管理者の鍵の控えを表示しました。60秒で消えます";
+    });}
     private GroupAdministration administration(){
         boolean legacyMember=group.certificate.format()==1&&!group.state.administrators().hasAdminBindings()
                 &&group.state.administrators().entries().size()==1&&!group.isAdministrator()&&group.peerCertificate!=null;
@@ -987,9 +1136,10 @@ final class LanController implements AutoCloseable {
         if(!preparation.begun())return;
         try{
             if(!preparation.poll())return;
-            var ticket=preparationTicket;int side=invitationSide;boolean individual=individualRemoval;
+            var ticket=preparationTicket;int side=invitationSide;boolean individual=individualRemoval,stage=stageTwo;
             cancelPreparation();
             if(invitation)displayPreparedInvitation(ticket,side);
+            else if(stage)advanceAfterStageTwo();
             else message=individual?"管理者から外しました":"対応のない管理者をすべて外しました";
             publish();
         }catch(RuntimeException failure){
@@ -1008,7 +1158,7 @@ final class LanController implements AutoCloseable {
     static boolean offerExpired(long began,long now){return now<began||now-began>=GroupAdministration.PENDING_NANOS;}
     private void cancelPreparation(){
         managementPending=null;removalBasis=null;
-        individualRemoval=false;
+        individualRemoval=false;stageTwo=false;
         if(preparation!=null){preparation.close();preparation=null;}
         confirmation=null;managementBusy=false;preparationTicket=null;Crypto.wipe(preparationBasis);preparationBasis=null;
         main.accept(ui::hideManagementConfirmation);
@@ -1264,6 +1414,7 @@ final class LanController implements AutoCloseable {
             if(cfg.management!=null){
                 cfg.management.beforeAdministrators(this::saveGrantedAdministration);
                 cfg.management.administratorRemoved(()->{clearAdministration();cancelPreparation();});
+                if(!restoredRecords.isEmpty())cfg.management.restored(restoredRecords);
             }
             final LanDht created;
             try{created=new LanDht(cfg);}catch(RuntimeException|LinkageError failure){if(cfg.management!=null)cfg.management.close();throw failure;}
@@ -1713,6 +1864,7 @@ final class LanController implements AutoCloseable {
         }
         int unknown=unknownCount();
         if(unknown>0&&stop.isEmpty())text+="\n対応のない管理者: "+unknown+" 件";
+        if(stop.isEmpty())text+=stageTwoText();
         if(revokedPeerForgotten)text+="\n相手は失効しました";
         if(keyMissed)text+="\n新しいグループの鍵があるようです。管理者の新しい招待を読んでください";
         if(!storageWarning.isEmpty())text+="\n"+storageWarning;
@@ -1733,6 +1885,9 @@ final class LanController implements AutoCloseable {
         Status status=new Status(text,ready,hasWifi,member,savedAdmin,busy||joining||managementBusy,endpoint!=null,store!=null&&store.erased(),store!=null&&store.erasing(),store==null?0:store.port(),certificateExpired||keyMissed,administrator&&savedMember&&!savedAdmin,dhtOn);
         status.unknown=unknown;status.operationsReady=stop.isEmpty();
         status.managementAdmin=group!=null&&group.isAdministrator()&&group.state.administrators().hasEntry(Crypto.ed25519Public(group.administratorSecret));
+        status.backup=member&&administrator;
+        status.restore=member&&!status.managementAdmin&&endpoint!=null&&dhtOn;
+        status.stageTwo=restoredKey!=null&&status.managementAdmin&&endpoint!=null&&dhtOn;
         main.accept(()->{if(!stopped)ui.render(status);});
     }
     @Override public synchronized void close(){

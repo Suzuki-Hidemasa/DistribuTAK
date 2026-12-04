@@ -246,6 +246,21 @@ public final class GroupAdministration implements AutoCloseable {
         bindings.add(AdminBinding.bound(p.message.administratorKey(),peer,p.message.encode()));
         var candidate=withBindings(bindings,AdminControl.approved(p.message,Math.addExact(state.administrators().version(),1)),name(peer));return candidate;
     }
+    /**
+     * 管理者の対応を変えずに、一覧の版だけを 1 つ進めた候補を作る（第14段。04 §8.1）。控えから戻した端末が段階 2 の N+2 のすぐあとに N+3 を出し、
+     * 戻した鍵を含む同じ版の候補が勝ち直す窓を閉じるために使う。署名は自分の管理者の鍵で、新しい暗号方式・署名の接頭辞は使わない。
+     * 失効の一覧は、ほかの候補と同じく版を 1 つ進めて署名し直す。保存と公開は {@link #persist} で行う。
+     * <p>
+     * Makes a candidate that only advances the list version by one, without changing administrator bindings (stage 14, 04 §8.1). A device that restored from the backup publishes N+3 right after
+     * N+2 of stage 2, to close the window in which a same-version candidate containing the restored key could win again. It is signed with this device's administrator key; no new cipher or signature prefix is used.
+     * As with other candidates, the revocation list is re-signed one version higher. Saving and publishing go through {@link #persist}.
+     *
+     * @return 版だけを進めた候補。The candidate that only advances the version.
+     * @throws SecurityException 管理者でないとき。When this device is not an administrator.
+     */
+    public synchronized Candidate advanceVersion() {
+        requireAdministrator();return withBindings(new ArrayList<>(bindings()),null,null);
+    }
     public synchronized AdminControl reject(SessionManager sessions,byte[] peer) {
         requireAdministrator();var cert=authenticate(sessions,peer,sessions.sessionId(peer));var p=checkedPending(peer,cert);
         if(p==null||p.outbound||!p.message.verifyPossessionProof())throw invalid();var reply=AdminControl.rejected(p.message);p.close();pending.remove(name(peer));return reply;
