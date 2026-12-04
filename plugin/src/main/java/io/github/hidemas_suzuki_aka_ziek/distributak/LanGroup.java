@@ -49,8 +49,8 @@ final class LanGroup implements AutoCloseable {
     // 署名者が一覧から外れたため、保存した相手を捨てたとき true（04 §4.5）。相手を保存し直すと false。
     // True when the saved peer was dropped because its signer left the list (04 §4.5). False again once a peer is saved.
     boolean signerRemovedPeerForgotten;
-    // 署名者が一覧から外れた保存の相手を、出し直した更新待ちへ差し替えて保存したとき true（04 §4.5）。口の期待を替えたら false に戻す。
-    // True when the saved peer whose signer left the list was replaced with its reissued pending renewal (04 §4.5). Back to false once the endpoint's expectation is updated.
+    // 署名者が一覧から外れた保存の相手を、出し直しの証明書（更新待ちか名簿）へ差し替えて保存したとき true（04 §4.5）。口の期待を替えたら false に戻す。
+    // True when the saved peer whose signer left the list was replaced with its reissued certificate (pending renewal or roster) (04 §4.5). Back to false once the endpoint's expectation is updated.
     boolean signerRemovedPeerReplaced;
     /**
      * 控えから戻した鍵の覚え（公開の値だけ。04 §8.1・state-v6-migration.md。2026-12-05 の利用者の決定）。
@@ -456,10 +456,10 @@ final class LanGroup implements AutoCloseable {
         peerCertificate=null;peerAddress=null;signerRemovedPeerForgotten=true;signerRemovedPeerReplaced=false;
     }
     /**
-     * 署名者が一覧から外れた保存の相手を、保存が確定したあとで、出し直した更新待ちの証明書へ差し替える（その更新待ちは消す。04 §4.5）。
+     * 署名者が一覧から外れた保存の相手を、保存が確定したあとで、出し直しの証明書（更新待ちか名簿）へ差し替える（その相手の更新待ちは消す。04 §4.5）。
      * 番地は保つ。口の期待は、次の定期の処理で替える（{@link #signerRemovedPeerReplaced}）。
      * <p>
-     * After the save is committed, replaces the saved peer whose signer left the list with its reissued pending renewal certificate, removing that pending renewal (04 §4.5).
+     * After the save is committed, replaces the saved peer whose signer left the list with its reissued certificate (pending renewal or roster), removing that peer's pending renewal (04 §4.5).
      * The address is kept. The endpoint's expectation is updated by the next periodic processing ({@link #signerRemovedPeerReplaced}).
      */
     void replaceSignerRemovedPeer(AdminRecords.Record certificate){

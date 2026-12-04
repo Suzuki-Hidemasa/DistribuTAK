@@ -33,8 +33,8 @@ final class VersionSixStorage {
         // 保存した相手を、この候補で捨てるか差し替えるか（署名者が候補の一覧に居ない。差し替えは replacement があるとき。04 §4.5）。
         // Whether this candidate drops or replaces the saved peer (its signer is absent from the candidate list; replaced when replacement is set, 04 §4.5).
         final boolean dropsPeer;
-        // dropsPeer のとき、捨てずに差し替える相手の証明書（出し直した更新待ち。無ければ null で捨てる。04 §4.5）。
-        // When dropsPeer, the certificate that replaces the peer instead of dropping it (the reissued pending renewal; null drops it, 04 §4.5).
+        // dropsPeer のとき、捨てずに差し替える相手の証明書（出し直した更新待ちか名簿の証明書。無ければ null で捨てる。04 §4.5）。
+        // When dropsPeer, the certificate that replaces the peer instead of dropping it (the reissued pending renewal or roster certificate; null drops it, 04 §4.5).
         final AdminRecords.Record replacement;
         // この候補で書く戻した鍵の覚え（候補の一覧に段階 2 を待つ鍵が無ければ、外した鍵へ移したもの。04 §8.1）。
         // The restored-key memory written by this candidate (moved to the removed keys when the candidate list lacks the key waiting for stage 2, 04 §8.1).
@@ -57,11 +57,13 @@ final class VersionSixStorage {
                               byte[] key,long keyVersion,Map<String,long[]> reservations,List<byte[]> outgoing,MemberDirectory directory,Map<String,String> labels,byte[] secret)throws Exception {
         long seq=Math.addExact(group.saveSeq,1),generation=files.nextGeneration();
         var management=ManagementState.candidate(group,generation,snapshot,group.clock);
+        if(directory!=null){management=management.directory(directory,labels);
+            for(byte[] encoded:management.roster)group.state.verifyStoredCertificateEvidence(AdminRecords.decode(encoded));}
+        // 差し替え先は、この候補で書く名簿からも探すので、名簿を決めたあとで決める（04 §4.5）。
+        // The replacement is also looked for in the roster this candidate writes, so it is decided after the roster is fixed (04 §4.5).
         var effects=Effects.of(group,management);
         boolean removesAdministrator=effects.removesAdministrator,dropsPeer=effects.dropsPeer;var replacement=effects.replacement;var memory=effects.restored;
         if(removesAdministrator)secret=new byte[0];
-        if(directory!=null){management=management.directory(directory,labels);
-            for(byte[] encoded:management.roster)group.state.verifyStoredCertificateEvidence(AdminRecords.decode(encoded));}
         if(reservations!=null||outgoing!=null)management=new ManagementState(generation,snapshot,management.union,management.roster,management.legacyPermissions,
                 management.aliases,reservations==null?management.reservations:reservations,outgoing==null?management.outgoing:outgoing,management.legacyAdministratorBasis,management.stopReason,management.checkpoint);
         boolean newCheckpoint=management.checkpoint==null||request!=null&&request.received();
@@ -176,7 +178,7 @@ final class VersionSixStorage {
      * <li>removesAdministrator: 自分の管理者の鍵が候補の一覧に無い（所属欄の管理者署名鍵を空にする）。</li>
      * <li>dropsPeer: 保存した相手の証明書の署名者が候補の一覧に居ない（2026-12-05 の利用者の決定。その相手を同じ保存で捨てる）。
      * ほかの検査（失効・期限・握手の鍵・番地など）は見ない。それらの失敗では捨てず、今までどおり読み戻しの検査で断る。</li>
-     * <li>replacement: dropsPeer のとき、その相手に更新待ちの証明書があり、候補の一覧で {@link #replacement} の検査を通るなら、捨てずにそれへ差し替える（2026-12-05 の利用者の決定）。</li>
+     * <li>replacement: dropsPeer のとき、その相手の出し直しの証明書（更新待ちか、候補の名簿）が、候補の一覧で {@link #replacement} の検査を通るなら、捨てずにそれへ差し替える（2026-12-05 の利用者の決定）。</li>
      * <li>restored: 段階 2 を待つ戻した鍵が候補の一覧に無ければ、外した鍵へ移した覚え（2026-12-05 の利用者の決定 A）。自分の管理者の鍵が候補の一覧に無いときは、段階 2 を待つ鍵を忘れた覚え（段階 1 の保存ではまだ管理者でないので、ここでは見ない）。</li>
      * </ul>
      * <p>
@@ -185,7 +187,7 @@ final class VersionSixStorage {
      * <li>removesAdministrator: this device's administrator key is absent from the candidate list (the membership's administrator signing key is emptied).</li>
      * <li>dropsPeer: the signer of the saved peer's certificate is absent from the candidate list (the user's decision of 2026-12-05; that peer is dropped in the same save).
      * Other checks (revocation, expiry, handshake key, address, ...) are not looked at here. Their failures do not drop the peer and are refused by the read-back check as before.</li>
-     * <li>replacement: when dropsPeer, if that peer has a pending renewal certificate that passes the {@link #replacement} check under the candidate list, the peer is replaced with it instead of being dropped (the user's decision of 2026-12-05).</li>
+     * <li>replacement: when dropsPeer, if that peer's reissued certificate (a pending renewal or one in the candidate roster) passes the {@link #replacement} check under the candidate list, the peer is replaced with it instead of being dropped (the user's decision of 2026-12-05).</li>
      * <li>restored: when the candidate list lacks the restored key waiting for stage 2, the memory with that key moved to the removed keys (the user's decision A of 2026-12-05). When this device's administrator key is absent from the candidate list, the memory without the pending key (at the stage-1 save this device is not yet an administrator, so that is not checked here).</li>
      * </ul>
      */
@@ -202,30 +204,49 @@ final class VersionSixStorage {
                 if(pending!=null&&!list.hasEntry(pending))restored=restored.removingPending();
                 else if(pending!=null&&removesAdministrator)restored=restored.withoutPending();
                 boolean dropsPeer=group.peerCertificate!=null&&!list.hasEntry(group.peerCertificate.signer());
-                return new Effects(removesAdministrator,dropsPeer,dropsPeer?replacement(group,state):null,restored);
+                return new Effects(removesAdministrator,dropsPeer,dropsPeer?replacement(group,state,candidate.roster):null,restored);
             }finally{state.clear();}
         }
         /**
          * 署名者が外れた保存の相手の差し替え先（04 §4.5。2026-12-05 の利用者の決定）。差し替え先を探す場所はここだけにする。
-         * その相手の更新待ちの証明書が、同じ身元で、保存した証明書より新しく、候補の一覧に居る管理者の署名で、
-         * 候補の一覧に対する証明書の検査（{@code validate} と同じ {@code verifyCertificate}。期限は緩めない。失効・台数なども同じ）に通るときだけ返す。
-         * 無いとき・通らないときは null（その相手を捨てる）。
+         * 出し直しの証明書として、その相手の更新待ち（{@code pendingRenewals}）と、この候補で書く名簿（{@code roster}。オンラインの「管理者を外す」・段階 2 の出し直しはここに入る）を見る。
+         * どれも、同じ身元で、保存した証明書より新しく、候補の一覧に居る管理者の署名で、
+         * 候補の一覧に対する証明書の検査（{@code validate} と同じ {@code verifyCertificate}。期限は緩めない。失効・台数なども同じ）に通るときだけ使う。
+         * 通るものが複数あれば、発行が最も新しいものを返す。無いとき・どれも通らないときは null（その相手を捨てる）。
          * <p>
          * The replacement for a saved peer whose signer left (04 §4.5, the user's decision of 2026-12-05). This is the only place that looks for it.
-         * The peer's pending renewal certificate is returned only when it has the same identity, is newer than the saved certificate, is signed by an administrator in the candidate list,
+         * As reissued certificates, the peer's pending renewal ({@code pendingRenewals}) and the roster this candidate writes ({@code roster}; the online "remove administrator" and stage-2 reissues go there) are examined.
+         * Each is used only when it has the same identity, is newer than the saved certificate, is signed by an administrator in the candidate list,
          * and passes the certificate check against the candidate list (the same {@code verifyCertificate} as {@code validate}; expiry is not relaxed; revocation, group size and the rest are the same).
-         * Otherwise (none, or it fails) null is returned and the peer is dropped.
+         * When several pass, the one issued last is returned. Otherwise (none, or none passes) null is returned and the peer is dropped.
          */
-        static AdminRecords.Record replacement(LanGroup group,AdminState candidate){
+        static AdminRecords.Record replacement(LanGroup group,AdminState candidate,List<byte[]> roster){
             var peer=group.peerCertificate;byte[] id=Crypto.blake2s(peer.field(0)),pending=group.pendingRenewal(id);
             try{
-                if(pending==null)return null;
-                var renewal=AdminRecords.decode(LanGroup.renewalCertificate(pending));
-                if(!Crypto.equal(renewal.field(0),peer.field(0))||renewal.issuedAt()<=peer.issuedAt()||!candidate.administrators().hasEntry(renewal.signer()))return null;
+                var found=new ArrayList<byte[]>();
+                if(pending!=null)found.add(pending);
+                found.addAll(roster);
+                AdminRecords.Record best=null;
+                for(int i=0;i<found.size();i++){
+                    var renewal=valid(found.get(i),pending!=null&&i==0,peer,candidate);
+                    if(renewal!=null&&(best==null||renewal.issuedAt()>best.issuedAt()))best=renewal;
+                }
+                return best;
+            }finally{Crypto.wipe(id);Crypto.wipe(pending);}
+        }
+        /**
+         * 出し直しの証明書（renewal なら更新待ちの形）を読み、差し替え先の条件をすべて満たせば返す。読めない・満たさないときは null（04 §4.5）。
+         * <p>
+         * Reads a reissued certificate (in the pending-renewal form when renewal) and returns it when it meets every condition of a replacement; null when it cannot be read or does not (04 §4.5).
+         */
+        private static AdminRecords.Record valid(byte[] encoded,boolean renewalForm,AdminRecords.Record peer,AdminState candidate){
+            try{
+                var renewal=AdminRecords.decode(renewalForm?LanGroup.renewalCertificate(encoded):encoded);
+                if(renewal.kind()!=AdminRecords.Kind.CERTIFICATE||!Crypto.equal(renewal.field(0),peer.field(0))||renewal.issuedAt()<=peer.issuedAt()
+                        ||!candidate.administrators().hasEntry(renewal.signer()))return null;
                 candidate.verifyCertificate(renewal,peer.field(1),false);
                 return renewal;
             }catch(RuntimeException invalid){return null;}
-            finally{Crypto.wipe(id);Crypto.wipe(pending);}
         }
     }
     private void install(LanGroup group,Candidate candidate){

@@ -154,6 +154,78 @@ public class RemovedSignerPeerTest {
         }
     }
     /**
+     * 受ける側の管理者（B）が A の証明書を出し直し、出した証明書を名簿に保存した形（{@code Port.issued} と同じく {@code saveDirectory}）。更新待ちは持たない。
+     * <p>
+     * A receiving administrator (B) that reissued A's certificate and saved the issued certificate in the roster (via {@code saveDirectory}, as {@code Port.issued} does). It holds no pending renewal.
+     */
+    static LanGroup administratorWithRoster(RosterExchangeTest.Pair p,LanControllerHarness.Disk disk)throws Exception{
+        var b=LanGroup.decode(p.b.encode(),p.wall,true);
+        try{
+            b.certificate=signedBy(b,b.identitySecret,b.handshakeSecret,StorageGroupTest.NOW+1,b.administratorSecret);
+            b.peerCertificate=p.a.certificate;b.peerAddress=ADDRESS;
+            disk.enableSix();disk.save(b);
+            var renewal=signedBy(b,p.a.identitySecret,p.a.handshakeSecret,p.a.certificate.issuedAt()+1,b.administratorSecret);
+            var directory=new MemberDirectory(b.state);if(b.management!=null){directory.restoreSnapshot(b.management.roster);}
+            directory.saved(b.certificate);directory.saved(renewal);
+            disk.saveDirectory(b,directory,b.management==null?java.util.Map.of():b.management.aliases);
+            assertNull(b.pendingRenewal(p.a.id()));assertSame(p.a.certificate,b.peerCertificate);
+            return b;
+        }catch(Exception|AssertionError failure){b.close();throw failure;}
+    }
+    // 名簿にある、身元が certificate と同じで発行がより新しい証明書。
+    // The roster certificate with the same identity as certificate and a newer issue time.
+    static AdminRecords.Record rosterRenewal(LanGroup group,AdminRecords.Record certificate){
+        for(byte[] encoded:group.management.roster){var r=AdminRecords.decode(encoded);
+            if(Crypto.equal(r.field(0),certificate.field(0))&&r.issuedAt()>certificate.issuedAt()){return r;}}
+        throw new AssertionError("no roster renewal");
+    }
+    /**
+     * 名簿に出し直した証明書を持つ管理者（04 §4.5。オンラインの「管理者を外す」・段階 2 の出し直しの形）: 枠を替える前に N+2（A を外す一覧）が届く。
+     * 名簿の証明書は候補の一覧の管理者（B）の署名で検査を通るので、捨てずにそれに差し替えて保存する（2026-12-05 の利用者の決定）。
+     * <p>
+     * An administrator holding the reissued certificate in its roster (04 §4.5; the shape of the online "remove administrator" and stage-2 reissue): N+2 (the list without A) arrives before its slot is switched.
+     * The roster certificate passes the check under an administrator of the candidate list (B), so the peer is replaced with it instead of being dropped (the user's decision of 2026-12-05).
+     */
+    @Test public void receivingAdministratorReplacesThePeerWithARosterCertificate()throws Exception{
+        try(var p=new RosterExchangeTest.Pair()){
+            var disk=new LanControllerHarness.Disk(54331);
+            try(var b=administratorWithRoster(p,disk)){
+                var renewal=rosterRenewal(b,p.a.certificate);
+                long version=b.state.administrators().version();
+                assertTrue(coordinator(p,b).receiveAdministrators(withoutA(p),disk.persistenceHooks(b)));
+                assertEquals(version+1,b.state.administrators().version());
+                assertNotNull(b.peerCertificate);assertArrayEquals(renewal.encode(),b.peerCertificate.encode());assertEquals(ADDRESS,b.peerAddress);
+                assertFalse(b.signerRemovedPeerForgotten);assertTrue(b.signerRemovedPeerReplaced);
+                try(var loaded=disk.load(p.wall)){
+                    assertNotNull("peer",loaded.peerCertificate);assertArrayEquals(renewal.encode(),loaded.peerCertificate.encode());
+                    assertFalse("blocked",loaded.storageBlocked);assertTrue("administrator",loaded.isAdministrator());
+                }
+            }
+        }
+    }
+    /**
+     * 名簿の証明書が検査を通らない（ここでは A の失効）ときは、今までどおり捨てる。検査は緩めない。
+     * <p>
+     * When the roster certificate fails the check (here A is revoked), the peer is dropped as before. The check is not relaxed.
+     */
+    @Test public void receivingAdministratorDropsThePeerWhenTheRosterCertificateFailsTheCheck()throws Exception{
+        try(var p=new RosterExchangeTest.Pair()){
+            var disk=new LanControllerHarness.Disk(54332);
+            try(var b=administratorWithRoster(p,disk)){
+                rosterRenewal(b,p.a.certificate);
+                var revocations=AdminRecords.list(AdminRecords.Kind.REVOCATIONS,b.groupId,b.state.revocations().version()+1,StorageGroupTest.NOW,
+                        List.of(p.a.id()),p.b.administratorSecret);
+                // 失効した相手はメモリの検査に通らないので、受ける口は失効の前に作る。
+                // A revoked peer fails the in-memory check, so the receiver is made before the revocation.
+                var receiver=coordinator(p,b);
+                assertTrue(receiver.receiveRevocations(revocations,disk.persistenceHooks(b)));
+                assertTrue(receiver.receiveAdministrators(withoutA(p),disk.persistenceHooks(b)));
+                assertNull(b.peerCertificate);assertTrue(b.signerRemovedPeerForgotten);assertFalse(b.signerRemovedPeerReplaced);
+                try(var loaded=disk.load(p.wall)){assertNull("peer",loaded.peerCertificate);assertFalse("blocked",loaded.storageBlocked);}
+            }
+        }
+    }
+    /**
      * 差し替える候補の保存が確定の前に失敗したら、メモリの相手・番地・更新待ちを残し、一覧も進めない。
      * <p>
      * If saving a replacing candidate fails before the commit, the in-memory peer, its address and the pending renewal stay and the list does not advance.
