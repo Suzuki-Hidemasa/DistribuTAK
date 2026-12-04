@@ -117,4 +117,47 @@ public class RemovedSignerPeerTest {
             }
         }
     }
+    /**
+     * 捨てる候補の保存が確定の前に失敗したら、メモリの相手と番地を残し、一覧も進めない。
+     * <p>
+     * If saving a candidate that drops the peer fails before the commit, the in-memory peer and its address stay and the list does not advance.
+     */
+    @Test public void failedDroppingSaveKeepsThePeerInMemory()throws Exception{
+        try(var p=new RosterExchangeTest.Pair()){
+            var disk=new LanControllerHarness.Disk(54326);
+            try(var member=member(p,disk)){
+                long version=member.state.administrators().version();var certificate=member.peerCertificate;
+                disk.failSave=true;
+                assertFalse(coordinator(p,member).receiveAdministrators(withoutA(p),disk.persistenceHooks(member)));
+                assertSame(certificate,member.peerCertificate);assertNotNull(member.peerAddress);
+                assertFalse(member.signerRemovedPeerForgotten);assertEquals(version,member.state.administrators().version());
+                disk.failSave=false;
+                try(var loaded=disk.load(p.wall)){assertNotNull(loaded.peerCertificate);assertEquals(version,loaded.state.administrators().version());}
+            }
+        }
+    }
+    /**
+     * 失効した相手の署名者も外れたときは、捨てる側に入る（前は署名者が一覧に居たので、根拠だけを確かめる道で保存できた）。04 §4.5。
+     * <p>
+     * When the signer of a revoked peer is also removed, the peer falls on the dropping side (before, the signer was in the list, so the evidence-only path could save it). 04 §4.5.
+     */
+    @Test public void revokedPeerWhoseSignerIsRemovedIsDropped()throws Exception{
+        try(var p=new RosterExchangeTest.Pair()){
+            var disk=new LanControllerHarness.Disk(54327);
+            try(var member=member(p,disk)){
+                var revocations=AdminRecords.list(AdminRecords.Kind.REVOCATIONS,member.groupId,member.state.revocations().version()+1,StorageGroupTest.NOW,
+                        List.of(p.a.id()),p.b.administratorSecret);
+                // 失効した相手はメモリの検査に通らないので、受ける口は失効の前に作る（失効と署名者外しが続けて届く形）。
+                // A revoked peer fails the in-memory check, so the receiver is made before the revocation (revocation and signer removal arriving back to back).
+                var receiver=coordinator(p,member);
+                assertTrue(receiver.receiveRevocations(revocations,disk.persistenceHooks(member)));
+                assertNotNull(member.peerCertificate);
+                long version=member.state.administrators().version();
+                assertTrue(receiver.receiveAdministrators(withoutA(p),disk.persistenceHooks(member)));
+                assertEquals(version+1,member.state.administrators().version());
+                assertNull(member.peerCertificate);assertTrue(member.signerRemovedPeerForgotten);
+                try(var loaded=disk.load(p.wall)){assertNull(loaded.peerCertificate);assertFalse(loaded.storageBlocked);}
+            }
+        }
+    }
 }

@@ -198,6 +198,12 @@ public class AdminRemovalWindowTest {
             assertNull(group(p.m).peerCertificate);
             for(String text:p.m.ui.statusTexts)assertFalse(text.contains("操作を取り消しました"));
             assertTrue(p.m.ui.statusTexts.stream().anyMatch(text->text.contains(LanController.SIGNER_REMOVED_PEER)));
+            // 捨てたあと、定期の処理が同じ相手を保存し直して捨て直すことを繰り返さない（保存の番号が進まず、印と文が残る）。
+            // After the drop, periodic processing does not keep re-saving and re-dropping the same peer (the save number stays, the mark and the text remain).
+            long sequence=group(p.m).saveSeq;
+            ticks(10,p.m);
+            assertEquals(sequence,group(p.m).saveSeq);assertNull(group(p.m).peerCertificate);
+            assertTrue(group(p.m).signerRemovedPeerForgotten);assertTrue(p.m.ui.last.text.contains(LanController.SIGNER_REMOVED_PEER));
             try(var saved=p.m.disk.load(p.wall)){
                 assertEquals(n+3,saved.state.administrators().version());assertNull(saved.peerCertificate);
                 assertFalse(saved.storageBlocked);assertTrue(saved.isAdministrator());
@@ -220,7 +226,6 @@ public class AdminRemovalWindowTest {
             var removal=AdminRecords.administrators(m.groupId,n+2,p.wall.millis(),java.util.List.of(current.binding(aKey)),aSecret);
             assertTrue(m.state.acceptAdministrators(removal,v->fail()));
             ticks(2,p.m);
-            assertNull(LanControllerHarness.field(p.m.controller,"restoredKey"));
             assertFalse(p.m.ui.last.stageTwo);assertFalse(p.m.ui.last.text.contains("段階 2 を待っています"));
             p.m.controller.beginStageTwo(p.m.controller.ticket());p.m.drain();
             assertNull(p.m.ui.confirmation);
@@ -238,10 +243,11 @@ public class AdminRemovalWindowTest {
             assertNull(p.m.endpoint());assertFalse(p.m.ui.last.stageTwo);
             p.m.controller.connect();p.m.drain();
             LanProofRenewalTest.until(()->p.m.ui.last.stageTwo,p.a,p.m);
-            assertNotNull(LanControllerHarness.field(p.m.controller,"restoredKey"));
+            assertNotNull(group(p.m).restored.key());
             p.m.controller.erase();p.m.drain();
-            assertNull(LanControllerHarness.field(p.m.controller,"restoredKey"));
-            assertTrue(((java.util.List<?>)LanControllerHarness.field(p.m.controller,"restoredRecords")).isEmpty());
+            // 覚えはグループの保存にあるので、消去でグループと一緒に消える。
+            // The memory lives in the group's save, so erasing removes it together with the group.
+            assertNull(LanControllerHarness.field(p.m.controller,"group"));assertTrue(p.m.disk.erased);
         }
     }
     /**
@@ -313,11 +319,12 @@ public class AdminRemovalWindowTest {
     @Test public void failedEraseStillForgetsTheRestoredKey()throws Exception{
         try(var p=AdminRestoreStageOneTest.ready()){
             restored(p);
-            assertNotNull(LanControllerHarness.field(p.m.controller,"restoredKey"));
+            var g=group(p.m);assertNotNull(g.restored.key());
             p.m.disk.afterStop=()->{throw new IllegalStateException("消去の途中で失敗しました");};
             p.m.controller.erase();p.m.drain();
-            assertNull(LanControllerHarness.field(p.m.controller,"restoredKey"));
-            assertTrue(((java.util.List<?>)LanControllerHarness.field(p.m.controller,"restoredRecords")).isEmpty());
+            // グループを手放し、覚えもグループと一緒に手放す（保存は消去が失敗した所まで残り、ほかの所属の値と同じ扱いになる）。
+            // The group is released and the memory with it (the save remains as far as the erase failed, handled like the other membership values).
+            assertNull(LanControllerHarness.field(p.m.controller,"group"));assertFalse(p.m.ui.last.stageTwo);
         }
     }
     /**

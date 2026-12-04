@@ -634,15 +634,11 @@ final class LanController implements AutoCloseable {
     // 控えから戻せないときの固定文（04 §8.1）。断った理由は出さない。
     // Fixed text when restoring from the backup is refused (04 §8.1). The reason is not shown.
     static final String RESTORE_UNAVAILABLE="管理者の鍵の控えから戻せません";
-    // 段階 1 で戻した鍵が外側に署名した記録（公開の値）。DHT を張り直しても出し続ける（04 §8.1）。
-    // Records whose outer layer the restored key signed in stage 1 (public values). Kept across DHT restarts (04 §8.1).
-    private List<io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.ManagedDhtRecord> restoredRecords=List.of();
-    // 戻した鍵の公開鍵。段階 2 で外す（04 §8.1）。
-    // The restored key's public key, removed in stage 2 (04 §8.1).
-    private byte[] restoredKey;
-    // 戻したグループの ID。グループが変わったら覚えを消す。
-    // The ID of the group restored into. The memory is cleared when the group changes.
-    private byte[] restoredGroup;
+    // 戻した鍵の覚え（公開鍵・段階 1 の記録 2 件・外した戻した鍵）は、グループの保存（LanGroup.restored）に持つ。起動し直しても残る（04 §8.1。2026-12-05 の利用者の決定）。
+    // The restored-key memory (public key, the two stage-1 records, removed restored keys) lives in the group's save (LanGroup.restored). It survives restarts (04 §8.1, the user's decision of 2026-12-05).
+    // 外した戻した鍵が最新の一覧に戻ったときの固定文（04 §8.1。2026-12-05 の利用者の決定 A）。
+    // Fixed text when a removed restored key is back in the latest list (04 §8.1, the user's decision A of 2026-12-05).
+    static final String RESTORED_KEY_RETURNED="外した戻した鍵が、管理者の一覧に戻っています。その鍵が署名した証明書も有効に戻ります。管理者は段階 2 をやり直してください";
     /**
      * 管理者の鍵の控えから管理者の席を戻す（第14段の段階 1。04 §8.1）。核の {@link AdminRestore#prepare} が版 N+1 と記録を作り、
      * 新しい鍵の秘密と N+1 を 1 回の保存に入れてから状態に入れ、そのあとで記録を出す（先に出して落ちると席を失うため）。
@@ -679,8 +675,11 @@ final class LanController implements AutoCloseable {
     static final String STAGE_TWO_PEERS="切り替えを待つ接続中の相手: ";
     // 保存した相手の証明書の署名者が一覧から外れ、その相手を保存から捨てたときの文（04 §4.5・§8.1）。
     // Text shown when the signer of the saved peer's certificate left the list and that peer was dropped from the saved state (04 §4.5 and §8.1).
-    static final String SIGNER_REMOVED_PEER="保存した相手の証明書は外した管理者の署名のため、相手の登録を消しました。その相手は入り直しが要ります";
+    static final String SIGNER_REMOVED_PEER="保存した相手の証明書は外した管理者の署名のため、相手の登録を消しました。同じ相手が新しい証明書でつながっていれば、自動で登録し直します。そうでなければ、その相手は入り直しが要ります";
     private long restoredAt;
+    // restoredAt を今の段階 2 の対象に合わせて測り始めたか。
+    // Whether restoredAt has been started for the current stage-2 target.
+    private boolean restoredClock;
     private boolean stageTwo;
     // 段階 2 の N+2 を出し終え、次の版（N+3）を待つ間 true。成功の文に使う。
     // True after stage 2 published N+2 while waiting for the next version (N+3). Used for the success text.
@@ -697,9 +696,10 @@ final class LanController implements AutoCloseable {
      */
     void beginStageTwo(Ticket ticket){submit(()->{
         requireTicket(ticket);requireReady();requireGroup();
-        if(!stageTwoReady()||endpoint==null||managedSessions==null||!managementActive()
+        byte[] target=stageTwoKey();
+        if(target==null||endpoint==null||managedSessions==null||!managementActive()
                 ||preparation!=null||managementPending!=null)throw new Unavailable("今は段階 2 へ進めません");
-        beginPreparation(ticket,0,false,List.of(restoredKey.clone()),false);
+        beginPreparation(ticket,0,false,List.of(target),false);
         stageTwo=true;Object token=confirmation;int online=preparation.preparation.incomplete();
         String text="戻した鍵を管理者から外します。外したあと、自動で次の版も出します。\n"+STAGE_TWO_PEERS+online+" 件。ほかの相手は、あとで入り直しが要ります。";
         main.accept(()->{if(confirmation==token&&accepts(ticket))ui.confirmManagement(token,"段階 2 へ進みますか",text);});
@@ -760,33 +760,69 @@ final class LanController implements AutoCloseable {
         windowRetry=false;log("LAN_ADMIN_NEXT_VERSION");
         if(stageTwoFinished){stageTwoFinished=false;message="戻した鍵を外し、次の版も出しました";}
     }
-    // 戻した鍵の覚え（公開鍵と段階 1 の記録）を消す。消去・管理者から外れたとき・段階 2 を終えたときに呼ぶ。
-    // Clear the restored-key memory (public key and stage-1 records). Called on erase, on removal from the administrators and when stage 2 ends.
-    private void forgetRestored(){restoredKey=null;restoredGroup=null;restoredRecords=List.of();}
-    // 戻した鍵の覚えが今の状態に合わなくなったら消す（別のグループ・自分が管理者でない・自分の鍵か戻した鍵が最新の一覧に無い）。
-    // 競合の N+1 に負けたとき・ほかの管理者が外したときもここで消える。所属を一時的に手放している間（group が null）は残す。
-    // Clear the restored-key memory when it no longer fits the state (another group, not an administrator, or our key or the restored key missing from the latest list).
-    // Losing to a competing N+1 or being removed by another administrator also clears it here. It is kept while the membership is temporarily released (group is null).
+    // 段階 2 の待ちの時間を測り直す印を戻す。消去・管理者から外れたとき・段階 2 を終えたときに呼ぶ。
+    // 戻した鍵の覚えそのものはメモリでは変えない（保存した形と停止印の照合を合わせるため）。今の状態に合わない覚えは段階 2 の判定（stageTwoKey）で使わず、
+    // 次の保存の中で整える（VersionSixStorage: 戻した鍵が一覧から外れたら外した鍵へ移し、自分が管理者から外れたら段階 2 を待つ鍵を忘れる）。
+    // Resets the mark that restarts the stage-2 wait time. Called on erase, on removal from the administrators and when stage 2 ends.
+    // The restored-key memory itself is not changed in memory (to keep it matching the saved shape and the stop-marker check). Memory that no longer fits the state is not used by the stage-2 check (stageTwoKey)
+    // and is tidied inside the next save (VersionSixStorage: when the restored key leaves the list it moves to the removed keys, and when this device leaves the administrators the pending key is forgotten).
+    private void forgetRestored(){restoredClock=false;}
+    // 段階 2 の対象が変わったら、待ちの時間を測り直す。
+    // When the stage-2 target changes, the wait time is measured again.
     private void pruneRestored(){
-        if(restoredKey==null||group==null)return;
-        if(!Arrays.equals(restoredGroup,group.groupId)||!stageTwoReady())forgetRestored();
+        if(group==null)return;
+        boolean target=stageTwoKey()!=null;
+        if(target&&!restoredClock){restoredAt=runtime.nanos.getAsLong();restoredClock=true;}
+        else if(!target)restoredClock=false;
     }
-    // 自分が管理者で、自分の鍵と戻した鍵が最新の一覧にあるときだけ、段階 2 のボタンと文を出す。
-    // Show the stage-2 button and text only when this device is an administrator and both its key and the restored key are in the latest list.
-    private boolean stageTwoReady(){
-        if(restoredKey==null||group==null||!group.isAdministrator())return false;
+    private boolean ownKeyInLatest(){
+        return group!=null&&group.isAdministrator()&&group.state.administrators().hasEntry(Crypto.ed25519Public(group.administratorSecret));
+    }
+    /**
+     * 段階 2 で外す鍵（04 §8.1）。自分が管理者で自分の鍵が最新の一覧にあるとき、段階 2 を待つ戻した鍵が一覧にあればそれ、
+     * 無ければ外したはずの戻した鍵のうち一覧に戻ったもの（2026-12-05 の利用者の決定 A: 段階 2 をやり直せる）。どれも無ければ null。
+     * <p>
+     * The key that stage 2 removes (04 §8.1). When this device is an administrator with its key in the latest list: the restored key waiting for stage 2 if it is in the list,
+     * otherwise a restored key that should have been removed but is back in the list (the user's decision A of 2026-12-05: stage 2 can be redone). Null if none.
+     */
+    private byte[] stageTwoKey(){
+        if(!ownKeyInLatest())return null;
+        var latest=group.state.administrators();byte[] pending=group.restored.key();
+        if(pending!=null&&latest.hasEntry(pending))return pending;
+        return returnedRestoredKey();
+    }
+    // 外したはずの戻した鍵のうち、最新の一覧に戻ったもの（古い順の最初）。無ければ null。
+    // The first (oldest) removed restored key that is back in the latest list, or null.
+    private byte[] returnedRestoredKey(){
+        if(group==null)return null;
         var latest=group.state.administrators();
-        return latest.hasEntry(Crypto.ed25519Public(group.administratorSecret))&&latest.hasEntry(restoredKey);
+        for(byte[] key:group.restored.removed())if(latest.hasEntry(key))return key;
+        return null;
     }
+    // 自分が管理者で、自分の鍵と段階 2 で外す鍵が最新の一覧にあるときだけ、段階 2 のボタンと文を出す。
+    // Show the stage-2 button and text only when this device is an administrator and both its key and the key stage 2 removes are in the latest list.
+    private boolean stageTwoReady(){return stageTwoKey()!=null;}
     // 段階 2 の手順（Preparation）が待つ相手と同じ数え方: 認証済みで接続中の相手のうち、証明書を戻した鍵が署名したもの。
     // Same count as the peers the stage-2 procedure (Preparation) waits for: authenticated connected peers whose certificate the restored key signed.
     private int stageTwoPeers(){
-        int peers=0;byte[] self=group.id();
+        int peers=0;byte[] self=group.id(),target=stageTwoKey();
+        if(target==null)return 0;
         for(var peer:endpoint.knownPeers()){
             var certificate=peer.certificate();byte[] id=Crypto.blake2s(certificate.field(0));
-            if(!Crypto.equal(id,self)&&managedSessions.verifiedSession(id)!=null&&Crypto.equal(certificate.signer(),restoredKey))peers++;
+            if(!Crypto.equal(id,self)&&managedSessions.verifiedSession(id)!=null&&Crypto.equal(certificate.signer(),target))peers++;
         }
         return peers;
+    }
+    /**
+     * 保存した段階 1 の記録 2 件を、構文と外側の署名を確かめて読む（期限は見ない。期限の切れた記録は DHT が受けない）。読めなければ出さない。
+     * <p>
+     * Reads the two saved stage-1 records, checking syntax and the outer signature (not the expiry; the DHT refuses expired records). Nothing is published if they cannot be read.
+     */
+    private static List<io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.ManagedDhtRecord> restoredRecords(LanGroup owner){
+        var records=new ArrayList<io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.ManagedDhtRecord>();
+        try{for(byte[] record:owner.restored.records())records.add(io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.ManagedDhtRecord.verifyStructure(record,owner.groupId));}
+        catch(RuntimeException invalid){return List.of();}
+        return records;
     }
     private String stageTwoText(){
         if(!stageTwoReady()||endpoint==null||managedSessions==null)return "";
@@ -812,11 +848,17 @@ final class LanController implements AutoCloseable {
             if(!restoredKeyBound(candidate.administrators(),result))throw new Unavailable(RESTORE_UNAVAILABLE);
             // 新しい鍵の秘密と N+1 を同じ保存に入れる。状態に入れるのは保存のあと（AdminState.applyCandidate）。
             // Put the new key's secret and N+1 in the same save. The state takes them only after the save (AdminState.applyCandidate).
+            // 戻した鍵の公開鍵と段階 1 の記録 2 件も、同じ保存に入れる（起動し直しても段階 2 へ進める。04 §8.1）。保存に失敗したら覚えを戻す。
+            // The restored key's public key and the two stage-1 records go into the same save (stage 2 stays possible after a restart, 04 §8.1). The memory is put back if the save fails.
+            var memory=group.restored.withPending(key,List.of(result.latestRecord().encode(),result.historyRecord().encode()));
             synchronized(managedSessions){saving(()->{
                 service.persist(candidate,snapshot->{
-                    byte[] secret=result.newAdministratorSecret();
+                    byte[] secret=result.newAdministratorSecret();var previous=group.restored;long sequence=group.saveSeq;
+                    group.restored=memory;
+                    // 保存が確定したあとの失敗では、覚えを戻さない（保存した形と合わせる）。
+                    // After a failure following the committed save, the memory is not put back (it must match the saved shape).
                     try{store.saveMembership(group,snapshot,secret);saved[0]=true;}
-                    catch(Exception failure){throw new IllegalStateException("戻しを保存できません");}
+                    catch(Exception failure){if(group.saveSeq==sequence)group.restored=previous;throw new IllegalStateException("戻しを保存できません");}
                     finally{Crypto.wipe(secret);}
                 },value->{});return null;
             });}
@@ -829,8 +871,7 @@ final class LanController implements AutoCloseable {
         // 一般メンバーとして作った管理操作を捨て、新しい鍵で作り直させる。
         // Drop the administration made as an ordinary member so that it is rebuilt with the new key.
         clearAdministration();
-        restoredRecords=List.of(result.latestRecord(),result.historyRecord());restoredKey=key.clone();restoredGroup=group.groupId.clone();
-        restoredAt=runtime.nanos.getAsLong();
+        restoredAt=runtime.nanos.getAsLong();restoredClock=true;
         refreshManagement=true;log("LAN_ADMIN_RESTORED");
         message="管理者の鍵を戻しました。名簿がそろったら、段階 2 へ進むを押してください";
     }
@@ -1523,7 +1564,11 @@ final class LanController implements AutoCloseable {
             if(cfg.management!=null){
                 cfg.management.beforeAdministrators(this::saveGrantedAdministration);
                 cfg.management.administratorRemoved(()->{clearAdministration();cancelPreparation();forgetRestored();});
-                if(!restoredRecords.isEmpty())cfg.management.restored(restoredRecords);
+                // 段階 2 を待つ鍵が今の状態に合うとき（段階 2 を始められるとき）だけ、段階 1 の記録を出す。
+                // Publish the stage-1 records only while the pending key fits the state (while stage 2 can be started).
+                byte[] pending=owner.restored.key();
+                var records=pending!=null&&Arrays.equals(pending,stageTwoKey())?restoredRecords(owner):List.<io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.ManagedDhtRecord>of();
+                if(!records.isEmpty())cfg.management.restored(records);
             }
             final LanDht created;
             try{created=new LanDht(cfg);}catch(RuntimeException|LinkageError failure){if(cfg.management!=null)cfg.management.close();throw failure;}
@@ -1636,6 +1681,11 @@ final class LanController implements AutoCloseable {
                 try{if(permits(CorePersistenceCoordinator.Operation.CATCH_UP)){if(session==null)sync.disconnected(id);else sync.connected(id,session);}}
                 finally{Crypto.wipe(id);Crypto.wipe(session);}
             }
+            // 署名者が外れて保存の相手を捨てたら、その相手とのセッションは確立していない扱いにする（04 §4.5）。
+            // 同じ身元が有効な新しい証明書で残っていれば、下で保存し直す前に記録するため、相手を保存し直す処理より先に見る。
+            // When the saved peer was dropped because its signer left, treat the session with it as not established (04 §4.5).
+            // This is checked before the peer is saved again below, so that the drop is logged even when the same identity remains with a valid new certificate.
+            if(group.peerCertificate==null&&group.signerRemovedPeerForgotten&&peerInCore){established=false;peerInCore=false;log("LAN_SIGNER_REMOVED_PEER");}
             if(!peers.isEmpty()) {
                 var peer=peers.get(0);
                 byte[] id=Crypto.blake2s(peer.certificate().field(0)),pending=group.pendingRenewal(id);
@@ -1651,9 +1701,6 @@ final class LanController implements AutoCloseable {
                     }
                 }finally{Crypto.wipe(id);Crypto.wipe(pending);}
             }
-            // 署名者が外れて保存の相手を捨てたら、その相手とのセッションは確立していない扱いにする（04 §4.5）。
-            // When the saved peer was dropped because its signer left, treat the session with it as not established (04 §4.5).
-            if(group.peerCertificate==null&&group.signerRemovedPeerForgotten&&peerInCore){established=false;peerInCore=false;log("LAN_SIGNER_REMOVED_PEER");}
             if(group.peerCertificate!=null&&group.state.revocations().hasEntry(Crypto.blake2s(group.peerCertificate.field(0)))){
                 endpoint.forgetPeer(Crypto.blake2s(group.peerCertificate.field(0)));group.forgetRevokedPeer();
                 try{saving(()->{store.save(group);return null;});}catch(Exception e){log("LAN_REVOKED_PEER_SAVE_FAILED");}
@@ -1980,6 +2027,7 @@ final class LanController implements AutoCloseable {
         int unknown=unknownCount();
         if(unknown>0&&stop.isEmpty())text+="\n対応のない管理者: "+unknown+" 件";
         if(stop.isEmpty())text+=stageTwoText();
+        if(returnedRestoredKey()!=null)text+="\n"+RESTORED_KEY_RETURNED;
         if(revokedPeerForgotten)text+="\n相手は失効しました";
         if(group!=null&&group.signerRemovedPeerForgotten)text+="\n"+SIGNER_REMOVED_PEER;
         if(keyMissed)text+="\n新しいグループの鍵があるようです。管理者の新しい招待を読んでください";

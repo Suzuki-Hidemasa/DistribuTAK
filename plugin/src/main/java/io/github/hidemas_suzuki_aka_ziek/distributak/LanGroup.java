@@ -8,6 +8,7 @@ import java.time.Clock;
 import java.util.*;
 import org.bouncycastle.util.encoders.Hex;
 import io.github.hidemas_suzuki_aka_ziek.distributak.core.*;
+import io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.ManagedDhtRecord;
 
 /** 第9段の1グループ・相手1台の保存状態。秘密の所有をまとめる。 */
 final class LanGroup implements AutoCloseable {
@@ -48,6 +49,91 @@ final class LanGroup implements AutoCloseable {
     // 署名者が一覧から外れたため、保存した相手を捨てたとき true（04 §4.5）。相手を保存し直すと false。
     // True when the saved peer was dropped because its signer left the list (04 §4.5). False again once a peer is saved.
     boolean signerRemovedPeerForgotten;
+    /**
+     * 控えから戻した鍵の覚え（公開の値だけ。04 §8.1・state-v6-migration.md。2026-12-05 の利用者の決定）。
+     * 段階 1 の保存で戻した鍵の公開鍵と公開の記録 2 件を入れ、その鍵を外す一覧の保存で「外した鍵」へ移す。
+     * 空のときは版 6 の保存に何も足さない（前と同じバイト列）。秘密は持たない。
+     * <p>
+     * Memory of the key restored from the backup (public values only, 04 §8.1 and state-v6-migration.md, the user's decision of 2026-12-05).
+     * The stage-1 save stores the restored key's public key and the two public records; the save of a list that removes that key moves it to the "removed keys".
+     * When empty, nothing is added to the version-6 save (the same bytes as before). It holds no secret.
+     */
+    RestoredMemory restored=RestoredMemory.EMPTY;
+    /**
+     * 戻した鍵の覚え。key は段階 2 を待つ戻した鍵（無ければ null）、records はその段階 1 の記録（0 件か 2 件）、removed は外した戻した鍵（古い順、最大 {@link #MAX_REMOVED} 件）。
+     * <p>
+     * Restored-key memory. key is the restored key waiting for stage 2 (null if none), records are its stage-1 records (0 or 2), and removed are the restored keys already removed (oldest first, at most {@link #MAX_REMOVED}).
+     */
+    static final class RestoredMemory {
+        // 外した戻した鍵を覚える件数の上限。超えたら古いものから忘れる。
+        // Upper bound on remembered removed restored keys. Beyond it, the oldest are forgotten.
+        static final int MAX_REMOVED=8;
+        static final RestoredMemory EMPTY=new RestoredMemory(null,List.of(),List.of());
+        private final byte[] key;private final List<byte[]> records,removed;
+        RestoredMemory(byte[] key,List<byte[]> records,List<byte[]> removed){
+            if(key!=null&&key.length!=32||key==null&&!records.isEmpty()||records.size()>2||removed.size()>MAX_REMOVED)throw new SecurityException("戻した鍵の覚えが違います");
+            for(byte[] record:records)if(record.length==0||record.length>io.github.hidemas_suzuki_aka_ziek.distributak.core.dht.DhtWire.MAX_TRANSFER_BYTES)throw new SecurityException("戻した鍵の覚えが違います");
+            for(int i=0;i<removed.size();i++){
+                if(removed.get(i).length!=32)throw new SecurityException("戻した鍵の覚えが違います");
+                for(int j=0;j<i;j++)if(Arrays.equals(removed.get(i),removed.get(j)))throw new SecurityException("戻した鍵の覚えが違います");
+            }
+            this.key=key==null?null:key.clone();
+            var r=new ArrayList<byte[]>();for(byte[] record:records)r.add(record.clone());this.records=List.copyOf(r);
+            var d=new ArrayList<byte[]>();for(byte[] k:removed)d.add(k.clone());this.removed=List.copyOf(d);
+        }
+        byte[] key(){return key==null?null:key.clone();}
+        List<byte[]> records(){var r=new ArrayList<byte[]>();for(byte[] record:records)r.add(record.clone());return r;}
+        List<byte[]> removed(){var d=new ArrayList<byte[]>();for(byte[] k:removed)d.add(k.clone());return d;}
+        boolean empty(){return key==null&&removed.isEmpty();}
+        // 段階 2 を待つ鍵として入れる（外した鍵の一覧は保つ）。
+        // Sets the key waiting for stage 2 (the removed keys are kept).
+        RestoredMemory withPending(byte[] value,List<byte[]> stageOneRecords){return new RestoredMemory(value,stageOneRecords,removed);}
+        // 段階 2 を待つ鍵を忘れる（外した鍵の一覧は保つ）。
+        // Forgets the key waiting for stage 2 (the removed keys are kept).
+        RestoredMemory withoutPending(){return key==null?this:new RestoredMemory(null,List.of(),removed);}
+        // 段階 2 を待つ鍵を、外した鍵へ移す。
+        // Moves the key waiting for stage 2 to the removed keys.
+        RestoredMemory removingPending(){
+            if(key==null)return this;
+            var d=new ArrayList<byte[]>();for(byte[] k:removed)if(!Arrays.equals(k,key))d.add(k);
+            d.add(key);while(d.size()>MAX_REMOVED)d.remove(0);
+            return new RestoredMemory(null,List.of(),d);
+        }
+        // 版 6 の保存の末尾に書く（空なら何も書かない）。
+        // Written at the end of the version-6 save (nothing when empty).
+        void write(DataOutputStream out)throws IOException{
+            if(empty())return;
+            out.writeByte(RESTORED_TAG);out.writeBoolean(key!=null);
+            if(key!=null){bytes(out,key);out.writeInt(records.size());for(byte[] record:records)bytes(out,record);}
+            out.writeInt(removed.size());for(byte[] k:removed)bytes(out,k);
+        }
+        static RestoredMemory read(DataInputStream in,byte[] groupId)throws IOException{
+            if(in.readUnsignedByte()!=RESTORED_TAG)throw new IOException("保存した記録に余分な値があります");
+            byte[] value=null;var records=new ArrayList<byte[]>();
+            if(in.readBoolean()){
+                value=LanGroup.key(in,32);int count=in.readInt();if(count<0||count>2)throw new IOException("戻した鍵の覚えが違います");
+                for(int i=0;i<count;i++){
+                    byte[] record=bytes(in);
+                    // 構文と外側の署名だけを確かめる（期限は見ない。24 時間を過ぎても段階 2 は進められる）。
+                    // Only the syntax and the outer signature are checked (not the expiry; stage 2 can proceed after 24 hours).
+                    try{ManagedDhtRecord.verifyStructure(record,groupId);}
+                    catch(RuntimeException invalid){throw new IOException("戻した鍵の覚えが違います");}
+                    records.add(record);
+                }
+            }
+            int count=in.readInt();if(count<0||count>MAX_REMOVED)throw new IOException("戻した鍵の覚えが違います");
+            var removed=new ArrayList<byte[]>();for(int i=0;i<count;i++)removed.add(LanGroup.key(in,32));
+            final RestoredMemory memory;
+            try{memory=new RestoredMemory(value,records,removed);}
+            catch(SecurityException invalid){throw new IOException("戻した鍵の覚えが違います");}
+            if(memory.empty())throw new IOException("戻した鍵の覚えが違います");
+            return memory;
+        }
+        @Override public String toString(){return "Restored key memory";}
+    }
+    // 版 6 の保存の末尾の、戻した鍵の覚えの印。
+    // Tag of the restored-key memory at the end of the version-6 save.
+    private static final int RESTORED_TAG=1;
     private LanGroup(){}
     boolean isAdministrator(){return administratorSecret!=null&&administratorSecret.length==32;}
     byte[] id(){return Crypto.blake2s(Crypto.ed25519Public(identitySecret));}
@@ -87,7 +173,7 @@ final class LanGroup implements AutoCloseable {
             group.management=previous.management;group.managementGeneration=previous.managementGeneration;
             group.managementDigest=previous.managementDigest==null?null:previous.managementDigest.clone();
             group.renewalCount=previous.renewalCount;group.syncInitialized=previous.syncInitialized;group.dhtLocalVersion=previous.dhtLocalVersion;
-            group.peerCertificate=previous.peerCertificate;group.peerAddress=previous.peerAddress;
+            group.peerCertificate=previous.peerCertificate;group.peerAddress=previous.peerAddress;group.restored=previous.restored;
             if(group.peerCertificate!=null)group.state.inheritStoredLegacyCertificate(previous.state,group.peerCertificate);
             if(previous.pendingHandshake!=null)group.pendingPeer(previous.pendingHandshake,previous.pendingAddress);
             for(var entry:previous.pendingRenewals.entrySet())group.pendingRenewals.put(entry.getKey(),entry.getValue().clone());
@@ -231,15 +317,23 @@ final class LanGroup implements AutoCloseable {
      * Version-6 encoding. With withoutPeer, the saved peer and its pending renewal are not written (a candidate that drops a peer whose signer left, 04 §4.5). The in-memory peer is unchanged.
      */
     byte[] encodeSix(ManagementState candidate,long generation,byte[] digest,byte[] key,long version,boolean withoutPeer)throws IOException {
-        return encode(candidate,generation,digest,key,version,administratorSecret,withoutPeer);
+        return encodeSix(candidate,generation,digest,key,version,withoutPeer,restored);
     }
-    byte[] encodeMembership(ManagementState candidate,long generation,byte[] digest,byte[] secret,boolean withoutPeer)throws IOException {
-        return encode(candidate,generation,digest,null,keyVersion,secret,withoutPeer);
+    /**
+     * 版 6 の符号。memory は書く戻した鍵の覚え（保存の候補ごとに決まる。04 §8.1）。メモリの覚えは変えない。
+     * <p>
+     * Version-6 encoding. memory is the restored-key memory to write (decided per save candidate, 04 §8.1). The in-memory memory is unchanged.
+     */
+    byte[] encodeSix(ManagementState candidate,long generation,byte[] digest,byte[] key,long version,boolean withoutPeer,RestoredMemory memory)throws IOException {
+        return encode(candidate,generation,digest,key,version,administratorSecret,withoutPeer,memory);
+    }
+    byte[] encodeMembership(ManagementState candidate,long generation,byte[] digest,byte[] secret,boolean withoutPeer,RestoredMemory memory)throws IOException {
+        return encode(candidate,generation,digest,null,keyVersion,secret,withoutPeer,memory);
     }
     private byte[] encode(ManagementState candidate,long generation,byte[] digest,byte[] key,long version)throws IOException {
-        return encode(candidate,generation,digest,key,version,administratorSecret,false);
+        return encode(candidate,generation,digest,key,version,administratorSecret,false,restored);
     }
-    private byte[] encode(ManagementState candidate,long generation,byte[] digest,byte[] key,long version,byte[] secret,boolean withoutPeer)throws IOException {
+    private byte[] encode(ManagementState candidate,long generation,byte[] digest,byte[] key,long version,byte[] secret,boolean withoutPeer,RestoredMemory memory)throws IOException {
         validate(true,candidate!=null);
         var peer=withoutPeer?null:peerCertificate;
         String dropped=withoutPeer&&peerCertificate!=null?Hex.toHexString(Crypto.blake2s(peerCertificate.field(0))):null;
@@ -259,6 +353,9 @@ final class LanGroup implements AutoCloseable {
             out.writeInt(pendingRenewals.size()-(dropped!=null&&pendingRenewals.containsKey(dropped)?1:0));
             for(var entry:pendingRenewals.entrySet())if(!entry.getKey().equals(dropped)){bytes(out,Hex.decode(entry.getKey()));bytes(out,entry.getValue());}
             out.writeLong(dhtLocalVersion);
+            // 戻した鍵の覚えは版 6 だけに、空でないときだけ書く（空なら前と同じバイト列。04 §8.1）。
+            // The restored-key memory is written only in version 6 and only when not empty (when empty, the same bytes as before, 04 §8.1).
+            if(candidate!=null)memory.write(out);
             out.flush();if(buffer.size()>StateEnvelope.MAX_BYTES-64)throw new IOException("保存の上限を超えています");
             return buffer.toByteArray();
         }
@@ -325,6 +422,7 @@ final class LanGroup implements AutoCloseable {
                 long dht=in.readLong();if(dht<0||dht==Long.MAX_VALUE)throw new IOException("DHT の版が違います");
                 group.dhtLocalVersion=dht;
             }
+            if(version==6&&in.available()!=0)group.restored=RestoredMemory.read(in,group.groupId);
             if(in.available()!=0)throw new IOException("保存した記録に余分な値があります");
             if(group.management!=null)group.management.verify(group,clock);
             if(version!=6)group.forgetRevokedPeer();

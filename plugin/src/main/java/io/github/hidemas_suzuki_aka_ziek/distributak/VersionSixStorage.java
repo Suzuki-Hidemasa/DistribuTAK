@@ -33,9 +33,12 @@ final class VersionSixStorage {
         // 保存した相手を、この候補で捨てるか（署名者が候補の一覧に居ない。04 §4.5）。
         // Whether this candidate drops the saved peer (its signer is absent from the candidate list, 04 §4.5).
         final boolean dropsPeer;
-        Candidate(long sequence,ManagementState management,byte[] state,byte[] wire,byte[] digest,byte[] key,long keyVersion,boolean removesAdministrator,boolean dropsPeer){
+        // この候補で書く戻した鍵の覚え（候補の一覧に段階 2 を待つ鍵が無ければ、外した鍵へ移したもの。04 §8.1）。
+        // The restored-key memory written by this candidate (moved to the removed keys when the candidate list lacks the key waiting for stage 2, 04 §8.1).
+        final LanGroup.RestoredMemory restored;
+        Candidate(long sequence,ManagementState management,byte[] state,byte[] wire,byte[] digest,byte[] key,long keyVersion,boolean removesAdministrator,boolean dropsPeer,LanGroup.RestoredMemory restored){
             this.sequence=sequence;this.management=management;this.state=state;this.wire=wire;this.digest=digest;this.key=key==null?null:key.clone();this.keyVersion=keyVersion;
-            this.removesAdministrator=removesAdministrator;this.dropsPeer=dropsPeer;
+            this.removesAdministrator=removesAdministrator;this.dropsPeer=dropsPeer;this.restored=restored;
         }
         public void close(){Crypto.wipe(state);Crypto.wipe(wire);Crypto.wipe(digest);Crypto.wipe(key);}
     }
@@ -51,7 +54,8 @@ final class VersionSixStorage {
                               byte[] key,long keyVersion,Map<String,long[]> reservations,List<byte[]> outgoing,MemberDirectory directory,Map<String,String> labels,byte[] secret)throws Exception {
         long seq=Math.addExact(group.saveSeq,1),generation=files.nextGeneration();
         var management=ManagementState.candidate(group,generation,snapshot,group.clock);
-        boolean removesAdministrator=removesAdministrator(group,management),dropsPeer=signerRemoved(group,management);
+        var effects=Effects.of(group,management);
+        boolean removesAdministrator=effects.removesAdministrator,dropsPeer=effects.dropsPeer;var memory=effects.restored;
         if(removesAdministrator)secret=new byte[0];
         if(directory!=null){management=management.directory(directory,labels);
             for(byte[] encoded:management.roster)group.state.verifyStoredCertificateEvidence(AdminRecords.decode(encoded));}
@@ -68,7 +72,7 @@ final class VersionSixStorage {
             management=management.checkpoint(new ManagementState.Checkpoint(number,generation,snapshot.records().size(),snapshot.administratorVersion(),snapshot.revocationVersion(),
                     snapshot.revocations(),received.encode(),target,previous,previous==null?null:request.requirement().subjects()));
             if(previous!=null&&previous.candidateLess())management=management.checkpoint(management.checkpoint.basis(group.state.snapshot()));
-            byte[] canonicalState=encode(group,management,seq,new byte[32],key,keyVersion,secret,dropsPeer),canonicalManagement=management.encode(true);
+            byte[] canonicalState=encode(group,management,seq,new byte[32],key,keyVersion,secret,dropsPeer,memory),canonicalManagement=management.encode(true);
             byte[] digest;
             try{digest=candidateDigest(canonicalState,canonicalManagement);}finally{Crypto.wipe(canonicalState);Crypto.wipe(canonicalManagement);}
             management=management.checkpoint(management.checkpoint.digest(digest));Crypto.wipe(digest);
@@ -76,13 +80,13 @@ final class VersionSixStorage {
         byte[] plain=management.encode(false),wire=null,state=null;
         try{
             wire=managementEnvelope.seal(plain);byte[] digest=Crypto.blake2s(wire);
-            state=encode(group,management,seq,digest,key,keyVersion,secret,dropsPeer);
+            state=encode(group,management,seq,digest,key,keyVersion,secret,dropsPeer,memory);
             var checked=management;
             boolean selfRevoked=management.union.stream().anyMatch(id->Crypto.equal(id,group.id()));
             if(!selfRevoked)try(var restored=LanGroup.decode(state,group.clock,true,(g,d)->checked)){
                 if(!ManagementState.sameSnapshot(restored.state.snapshot(),snapshot))throw new IOException("保存候補の管理状態が違います");
             }
-            return new Candidate(seq,management,state,wire,digest,key,keyVersion,removesAdministrator,dropsPeer);
+            return new Candidate(seq,management,state,wire,digest,key,keyVersion,removesAdministrator,dropsPeer,memory);
         }catch(Exception e){Crypto.wipe(wire);Crypto.wipe(state);throw e;}finally{Crypto.wipe(plain);}
     }
     private void checkSpace(Candidate candidate)throws IOException{
@@ -96,12 +100,13 @@ final class VersionSixStorage {
         }
     }
     private static byte[] encode(LanGroup group,ManagementState management,long sequence,byte[] digest,byte[] key,long version)throws IOException{
-        return encode(group,management,sequence,digest,key,version,null,false);
+        return encode(group,management,sequence,digest,key,version,null,false,group.restored);
     }
-    private static byte[] encode(LanGroup group,ManagementState management,long sequence,byte[] digest,byte[] key,long version,byte[] secret,boolean withoutPeer)throws IOException{
+    private static byte[] encode(LanGroup group,ManagementState management,long sequence,byte[] digest,byte[] key,long version,byte[] secret,boolean withoutPeer,
+                                 LanGroup.RestoredMemory restored)throws IOException{
         long old=group.saveSeq;group.saveSeq=sequence;
-        try{return secret==null?group.encodeSix(management,management.generation,digest,key,version,withoutPeer):
-                group.encodeMembership(management,management.generation,digest,secret,withoutPeer);}finally{group.saveSeq=old;}
+        try{return secret==null?group.encodeSix(management,management.generation,digest,key,version,withoutPeer,restored):
+                group.encodeMembership(management,management.generation,digest,secret,withoutPeer,restored);}finally{group.saveSeq=old;}
     }
     synchronized int saveMembership(LanGroup group,StateEnvelope.AtomicTarget target,AdminRecordStore.Snapshot snapshot,byte[] secret)throws Exception{
         if(pending!=null||group.storageBlocked)throw new IllegalStateException("保存を待たせています");
@@ -162,30 +167,45 @@ final class VersionSixStorage {
         }catch(Exception e){candidate.close();throw e;}
     }
     synchronized void stagedCommitted(LanGroup group,Candidate candidate){install(group,candidate);}
-    private static boolean removesAdministrator(LanGroup group,ManagementState candidate){
-        if(!group.isAdministrator())return false;
-        var state=LanGroup.restore(group.groupId,group.urlAdmin,candidate.snapshot,group.clock);
-        try{return !state.administrators().hasEntry(Crypto.ed25519Public(group.administratorSecret));}
-        finally{state.clear();}
-    }
     /**
-     * 保存した相手の証明書の署名者が、保存する候補の一覧に居ないか（04 §4.5。2026-12-05 の利用者の決定）。居ないときだけ、その相手を同じ保存で捨てる。
-     * ほかの検査（失効・期限・握手の鍵・番地など）は見ない。それらの失敗では捨てず、今までどおり読み戻しの検査で断る。
+     * 保存する候補の一覧から決まる、同じ保存で行うこと（04 §4.5・§8.1）。候補の一覧の鎖の復元は 1 回にまとめる。
+     * <ul>
+     * <li>removesAdministrator: 自分の管理者の鍵が候補の一覧に無い（所属欄の管理者署名鍵を空にする）。</li>
+     * <li>dropsPeer: 保存した相手の証明書の署名者が候補の一覧に居ない（2026-12-05 の利用者の決定。その相手を同じ保存で捨てる）。
+     * ほかの検査（失効・期限・握手の鍵・番地など）は見ない。それらの失敗では捨てず、今までどおり読み戻しの検査で断る。</li>
+     * <li>restored: 段階 2 を待つ戻した鍵が候補の一覧に無ければ、外した鍵へ移した覚え（2026-12-05 の利用者の決定 A）。自分の管理者の鍵が候補の一覧に無いときは、段階 2 を待つ鍵を忘れた覚え（段階 1 の保存ではまだ管理者でないので、ここでは見ない）。</li>
+     * </ul>
      * <p>
-     * Whether the signer of the saved peer's certificate is absent from the candidate list being saved (04 §4.5, the user's decision of 2026-12-05). Only then is that peer dropped in the same save.
-     * Other checks (revocation, expiry, handshake key, address, ...) are not looked at here. Their failures do not drop the peer and are refused by the read-back check as before.
+     * What the same save does, decided by the candidate list being saved (04 §4.5 and §8.1). The candidate list's chain is restored only once.
+     * <ul>
+     * <li>removesAdministrator: this device's administrator key is absent from the candidate list (the membership's administrator signing key is emptied).</li>
+     * <li>dropsPeer: the signer of the saved peer's certificate is absent from the candidate list (the user's decision of 2026-12-05; that peer is dropped in the same save).
+     * Other checks (revocation, expiry, handshake key, address, ...) are not looked at here. Their failures do not drop the peer and are refused by the read-back check as before.</li>
+     * <li>restored: when the candidate list lacks the restored key waiting for stage 2, the memory with that key moved to the removed keys (the user's decision A of 2026-12-05). When this device's administrator key is absent from the candidate list, the memory without the pending key (at the stage-1 save this device is not yet an administrator, so that is not checked here).</li>
+     * </ul>
      */
-    private static boolean signerRemoved(LanGroup group,ManagementState candidate){
-        if(group.peerCertificate==null)return false;
-        var state=LanGroup.restore(group.groupId,group.urlAdmin,candidate.snapshot,group.clock);
-        try{return !state.administrators().hasEntry(group.peerCertificate.signer());}
-        finally{state.clear();}
+    private static final class Effects {
+        final boolean removesAdministrator,dropsPeer;final LanGroup.RestoredMemory restored;
+        private Effects(boolean removesAdministrator,boolean dropsPeer,LanGroup.RestoredMemory restored){
+            this.removesAdministrator=removesAdministrator;this.dropsPeer=dropsPeer;this.restored=restored;
+        }
+        static Effects of(LanGroup group,ManagementState candidate){
+            var state=LanGroup.restore(group.groupId,group.urlAdmin,candidate.snapshot,group.clock);
+            try{
+                var list=state.administrators();var restored=group.restored;byte[] pending=restored.key();
+                boolean removesAdministrator=group.isAdministrator()&&!list.hasEntry(Crypto.ed25519Public(group.administratorSecret));
+                if(pending!=null&&!list.hasEntry(pending))restored=restored.removingPending();
+                else if(pending!=null&&removesAdministrator)restored=restored.withoutPending();
+                return new Effects(removesAdministrator,group.peerCertificate!=null&&!list.hasEntry(group.peerCertificate.signer()),restored);
+            }finally{state.clear();}
+        }
     }
     private void install(LanGroup group,Candidate candidate){
         if(candidate.removesAdministrator){
             Crypto.wipe(group.administratorSecret);group.administratorSecret=new byte[0];
         }
         if(candidate.dropsPeer)group.forgetSignerRemovedPeer();
+        group.restored=candidate.restored;
         group.saveSeq=candidate.sequence;group.management=candidate.management;group.managementGeneration=candidate.management.generation;
         Crypto.wipe(group.managementDigest);group.managementDigest=candidate.digest.clone();
         if(candidate.key!=null){Crypto.wipe(group.groupKey);group.groupKey=candidate.key.clone();group.keyVersion=candidate.keyVersion;}

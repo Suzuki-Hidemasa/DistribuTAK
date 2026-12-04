@@ -94,7 +94,7 @@ final class GroupStateStorage {
             if(finished)throw new IllegalStateException("仮の保存は確定か取消済みです");
             try{
                 if(candidate!=null&&!ManagementState.sameSnapshot(group.state.snapshot(),candidate.management.snapshot))throw new SecurityException("仮の管理状態が変わっています");
-                byte[] current=candidate==null?group.encode():group.encodeSix(candidate.management,candidate.management.generation,candidate.digest,null,group.keyVersion);
+                byte[] current=candidate==null?group.encode():group.encodeSix(candidate.management,candidate.management.generation,candidate.digest,null,group.keyVersion,false,candidate.restored);
                 try{if(!Crypto.equal(digest,Crypto.blake2s(current)))throw new SecurityException("仮の保存の中身が変わっています");}
                 finally{Crypto.wipe(current);}
                 staged.commit();
