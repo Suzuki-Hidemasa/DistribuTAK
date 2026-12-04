@@ -353,7 +353,7 @@ public class VersionSixStorageTest {
         }
     }
     @Test public void nonzeroPartialLegacyMarkerCannotBeReinitializedByStartupOrSave()throws Exception{
-        for(int length:new int[]{1,128,255,256,257}){
+        for(boolean saveFirst:new boolean[]{true,false})for(int length:new int[]{1,128,255,256,257}){
             try(var g=group()){
                 f.storage().save(g);byte[] original=f.state.value.clone();marker.bytes=new byte[length];marker.bytes[0]=68;
                 byte[] invalid=marker.bytes.clone();int writes=marker.writes;
@@ -362,17 +362,13 @@ public class VersionSixStorageTest {
                     assertThrows(IOException.class,()->storage().prepareNetwork(loaded));
                     assertThrows(IllegalStateException.class,()->storage().save(loaded));
                 }
-                assertThrows(IOException.class,()->storage().prepareNetwork(g));
-                // 読み込みのあとの破損として印が立つので、次の保存は止める側の例外になる（DTAK-20）。
-                // The post-load corruption sets the flags, so the next save fails as blocked (DTAK-20).
-                assertTrue(g.storageBlocked);assertTrue(g.invalidStopMarker);
-                assertThrows(IllegalStateException.class,()->storage().save(g));
+                refuseBrokenLegacyMarker(g,saveFirst);
                 assertEquals(writes,marker.writes);assertArrayEquals(invalid,marker.bytes);assertArrayEquals(original,f.state.value);
             }
         }
     }
     @Test public void loneActiveLegacySlotCannotBeReinitialized()throws Exception{
-        for(int offset:new int[]{0,StopMarker.SLOT_BYTES}){
+        for(boolean saveFirst:new boolean[]{true,false})for(int offset:new int[]{0,StopMarker.SLOT_BYTES}){
             marker.bytes=null;
             try(var g=group()){
                 f.storage().save(g);storage().prepareNetwork(g);
@@ -383,14 +379,31 @@ public class VersionSixStorageTest {
                     assertThrows(IOException.class,()->storage().prepareNetwork(loaded));
                     assertThrows(IllegalStateException.class,()->storage().save(loaded));
                 }
-                assertThrows(IOException.class,()->storage().prepareNetwork(g));
-                // 読み込みのあとの破損として印が立つので、次の保存は止める側の例外になる（DTAK-20）。
-                // The post-load corruption sets the flags, so the next save fails as blocked (DTAK-20).
-                assertTrue(g.storageBlocked);assertTrue(g.invalidStopMarker);
-                assertThrows(IllegalStateException.class,()->storage().save(g));
+                refuseBrokenLegacyMarker(g,saveFirst);
                 assertEquals(writes,marker.writes);assertArrayEquals(invalid,marker.bytes);
             }
         }
+    }
+    /**
+     * 版 5 のまま壊れた印を、保存か口を開く準備のどちらかが先に調べて断り、印を立てる。そのあとの残りの一方も断る（DTAK-20。04 §4.5）。
+     * <p>
+     * Either a save or network preparation first inspects and refuses a broken version 5 marker and sets the flags; the remaining call then refuses too (DTAK-20, 04 §4.5).
+     *
+     * @param g 版 5 のグループ。The version 5 group.
+     * @param saveFirst 保存を先に呼ぶなら true。True to call save first.
+     * @throws Exception 試験の準備に失敗したとき。When the test setup fails.
+     */
+    private void refuseBrokenLegacyMarker(LanGroup g,boolean saveFirst)throws Exception{
+        assertFalse(g.storageBlocked);assertFalse(g.invalidStopMarker);
+        // 先に呼んだほうが印を調べて断り、印を書かずに止める印を立てる。
+        // The first call inspects the marker, refuses without writing it, and sets the stop flags.
+        if(saveFirst)assertThrows(IOException.class,()->storage().save(g));
+        else assertThrows(IOException.class,()->storage().prepareNetwork(g));
+        assertTrue(g.storageBlocked);assertTrue(g.invalidStopMarker);assertNull(g.management);
+        // 印が立ったあとは、残りの一方も止める側で断る。
+        // After the flags are set, the remaining call is refused as blocked.
+        if(saveFirst)assertThrows(IOException.class,()->storage().prepareNetwork(g));
+        else assertThrows(IllegalStateException.class,()->storage().save(g));
     }
     @Test public void loneClearWithDifferentVersionStopsLegacyLoad()throws Exception{
         rejectLegacyLoneClearMismatch(true);
@@ -399,7 +412,7 @@ public class VersionSixStorageTest {
         rejectLegacyLoneClearMismatch(false);
     }
     private void rejectLegacyLoneClearMismatch(boolean version)throws Exception{
-        for(int offset:new int[]{0,StopMarker.SLOT_BYTES}){
+        for(boolean saveFirst:new boolean[]{true,false})for(int offset:new int[]{0,StopMarker.SLOT_BYTES}){
             marker.bytes=null;
             try(var g=group()){
                 f.storage().save(g);storage().prepareNetwork(g);
@@ -414,11 +427,7 @@ public class VersionSixStorageTest {
                     assertThrows(IOException.class,()->storage().prepareNetwork(loaded));
                     assertThrows(IllegalStateException.class,()->storage().save(loaded));
                 }
-                assertThrows(IOException.class,()->storage().prepareNetwork(g));
-                // 読み込みのあとの破損として印が立つので、次の保存は止める側の例外になる（DTAK-20）。
-                // The post-load corruption sets the flags, so the next save fails as blocked (DTAK-20).
-                assertTrue(g.storageBlocked);assertTrue(g.invalidStopMarker);
-                assertThrows(IllegalStateException.class,()->storage().save(g));
+                refuseBrokenLegacyMarker(g,saveFirst);
                 assertArrayEquals(before,marker.bytes);assertEquals(writes,marker.writes);
                 assertArrayEquals(state,f.state.value);assertArrayEquals(settings,f.settings.value);
             }

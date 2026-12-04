@@ -47,6 +47,34 @@ public class LanRejoinBehaviourTest {
             try(var saved=pair[0].load(CLOCK)){assertTrue(saved.peerCertificate.expiresAt()<=CLOCK.millis());}
         }
     }
+    /**
+     * 期限切れの入り直しで、版 5 の印が読み込みのあとに壊れていたら、期限切れの文ではなく INVALID の固定文を出す（DTAK-20。04 §4.5）。
+     * <p>
+     * When an expired member rejoins and the version 5 marker broke after load, show the INVALID fixed text instead of the expired text (DTAK-20, 04 §4.5).
+     */
+    @Test public void expiredRejoinWithLegacyMarkerBrokenAfterLoadShowsInvalidText()throws Exception{
+        var pair=expiredPair();
+        if(pair[1].managementFiles==null)pair[1].enableSix();
+        try(var member=pair[1].load(CLOCK)){assertNull(member.management);pair[1].prepareNetwork(member);}
+        assertEquals(StopMarker.Status.CLEAR,pair[1].stopMarker.marker().inspect().status());
+        byte[] state=pair[1].state.value.clone();
+        try(var admin=new LanControllerHarness(pair[0]);var member=new LanControllerHarness(pair[1])){
+            assertTrue(member.ui.last.rejoin);assertFalse(member.ui.last.running);
+            assertNull(LanBehaviourWiringTest.group(member).management);
+            pair[1].stopMarker.bytes[0]^=1;pair[1].stopMarker.bytes[StopMarker.SLOT_BYTES]^=1;
+            assertEquals(StopMarker.Status.INVALID,pair[1].stopMarker.marker().inspect().status());
+            byte[] invalid=pair[1].stopMarker.bytes.clone();int writes=pair[1].stopMarker.writes;
+            member.beginJoin(admin);
+            LanControllerHarness.until(()->!member.ui.last.busy,admin,member);
+            assertTrue(member.ui.last.text.contains("保存した停止の記録を確かめられません。通信を止めています"));
+            assertFalse(member.ui.last.running);assertFalse(member.ui.last.operationsReady);
+            assertTrue(LanBehaviourWiringTest.group(member).invalidStopMarker);
+            member.offset.addAndGet(300_000_000_000L);member.tick();member.tick();
+            assertTrue(member.ui.last.text.contains("保存した停止の記録を確かめられません。通信を止めています"));
+            assertEquals(writes,pair[1].stopMarker.writes);assertArrayEquals(invalid,pair[1].stopMarker.bytes);
+            assertArrayEquals(state,pair[1].state.value);
+        }
+    }
     @Test public void unrelatedInvitationDoesNotStopKeyMissedEndpointOrWriteState()throws Exception{
         try(var member=new LanControllerHarness()){
             member.create();var field=LanController.class.getDeclaredField("keyMissed");field.setAccessible(true);field.setBoolean(member.controller,true);
