@@ -15,11 +15,20 @@ import java.util.*;
 import java.util.function.Consumer;
 import io.github.hidemas_suzuki_aka_ziek.distributak.core.*;
 
-/** 画像を保存せず、Y平面だけをQRの解析へ渡す。 */
-final class QrCamera implements AutoCloseable {
+/**
+ * 画像を保存せず、Y平面だけをQRの解析へ渡す。読んだ文字列はカメラのスレッドで parser にだけ渡し、種類ごとの値にしてから渡す（04 §5.2・§8.1）。
+ * <p>
+ * Passes only the Y plane to QR parsing without saving images. The read string goes only to the parser on the camera thread and is handed on as a value of one kind (04 §5.2, §8.1).
+ *
+ * @param <T> 読んだ値の型。The type of the value read.
+ */
+final class QrCamera<T> implements AutoCloseable {
     private final Context context;
     private final TextureView preview;
-    private final Consumer<Invitation> found;
+    private final Consumer<T> found;
+    private final InvitationQr.Parser<T> parser;
+    private final Consumer<T> discard;
+    private final String unreadable;
     private final Consumer<String> status;
     private final HandlerThread thread=new HandlerThread("distributak-camera");
     private final Handler handler;
@@ -42,8 +51,37 @@ final class QrCamera implements AutoCloseable {
     private Surface surface;
     private SurfaceTexture texture;
     private boolean opening;
-    QrCamera(Context context,TextureView preview,Consumer<Invitation> found,Consumer<String> status) {
+    /**
+     * 招待を読むカメラ。
+     * <p>
+     * A camera that reads invitations.
+     *
+     * @param context 画面の文脈。The screen context.
+     * @param preview 映像の表示。The preview view.
+     * @param found 読んだ招待を受ける口。Receives the invitation that was read.
+     * @param status 状態の文を受ける口。Receives status texts.
+     * @return カメラ。The camera.
+     */
+    static QrCamera<Invitation> invitations(Context context,TextureView preview,Consumer<Invitation> found,Consumer<String> status){
+        return new QrCamera<>(context,preview,InvitationQr::parse,found,Invitation::close,"招待を読み取れません。QRを画面の中央に合わせてください",status);
+    }
+    /**
+     * 管理者の鍵の控えを読むカメラ（04 §8.1）。画像のファイルからは読まない。
+     * <p>
+     * A camera that reads administrator key backups (04 §8.1). It does not read image files.
+     *
+     * @param context 画面の文脈。The screen context.
+     * @param preview 映像の表示。The preview view.
+     * @param found 読んだ控えを受ける口。受けた側が閉じる。Receives the backup that was read; the receiver closes it.
+     * @param status 状態の文を受ける口。Receives status texts.
+     * @return カメラ。The camera.
+     */
+    static QrCamera<AdminKeyBackup> backups(Context context,TextureView preview,Consumer<AdminKeyBackup> found,Consumer<String> status){
+        return new QrCamera<>(context,preview,InvitationQr::parseBackup,found,AdminKeyBackup::close,"控えを読み取れません。QRを画面の中央に合わせてください",status);
+    }
+    private QrCamera(Context context,TextureView preview,InvitationQr.Parser<T> parser,Consumer<T> found,Consumer<T> discard,String unreadable,Consumer<String> status) {
         this.context=context;this.preview=preview;this.found=found;this.status=status;
+        this.parser=parser;this.discard=discard;this.unreadable=unreadable;
         displays=(DisplayManager)context.getSystemService(Context.DISPLAY_SERVICE);
         thread.start();handler=new Handler(thread.getLooper());
         try {
@@ -120,10 +158,10 @@ final class QrCamera implements AutoCloseable {
             int width=image.getWidth(),height=image.getHeight();var plane=image.getPlanes()[0];
             luminance=CameraGeometry.luminance(plane.getBuffer(),width,height,plane.getRowStride(),plane.getPixelStride());
             try {
-                Invitation invitation=InvitationQr.decode(luminance,width,height);
-                if(closed){invitation.close();return;}
-                close();found.accept(invitation);
-            }catch(Exception invalid){status.accept("招待を読み取れません。QRを画面の中央に合わせてください");}
+                T value=InvitationQr.decode(luminance,width,height,parser);
+                if(closed){discard.accept(value);return;}
+                close();found.accept(value);
+            }catch(Exception invalid){status.accept(unreadable);}
         }catch(RuntimeException invalid){if(!closed)fail();}
         finally{Crypto.wipe(luminance);}
     }

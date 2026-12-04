@@ -207,4 +207,26 @@ class AdminRestoreStageTwoTest {
             }
         }
     }
+
+    @Test void advanceVersionKeepsBindingsAndOtherNodesAcceptIt() {
+        // N+3 の形: 対応を変えずに版だけを 1 つ進める（04 §8.1）。一般メンバーは作れない。
+        // The shape of N+3: advance only the version by one without changing bindings (04 §8.1). An ordinary member cannot make it.
+        try(var a=f.new Node(1);var m=f.new Node(3);var ga=t.service(a,true);var gm=t.service(m,false)) {
+            var one=AdminRecords.administrators(f.group,1,f.time.millis,ga.bindings(),f.admin);
+            for(var node:List.of(a,m))assertTrue(node.state.acceptAdministrators(one,v->fail()));
+            var before=a.state.administrators();
+            var next=ga.advanceVersion();
+            assertEquals(before.version()+1,next.administrators().version());
+            assertEquals(before.entries().size(),next.administrators().entries().size());
+            for(int i=0;i<before.bindings().size();i++) {
+                assertArrayEquals(before.bindings().get(i).administratorKey(),next.administrators().bindings().get(i).administratorKey());
+                assertEquals(before.bindings().get(i).state(),next.administrators().bindings().get(i).state());
+                assertArrayEquals(before.bindings().get(i).memberId(),next.administrators().bindings().get(i).memberId());
+            }
+            ga.persist(next,s->{},c->{});
+            assertEquals(2,a.state.administrators().version());
+            assertTrue(m.state.acceptAdministrators(next.administrators(),v->fail()));
+            assertThrows(SecurityException.class,gm::advanceVersion);
+        }
+    }
 }

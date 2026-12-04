@@ -34,6 +34,9 @@ final class ManagedDhtExchange implements AutoCloseable,ManagedDependencies {
         Lookup(long began){this.began=began;}
     }
     private boolean closed;
+    // 控えから戻したときに戻した鍵が外側に署名した記録（04 §8.1）。この記録に限り、外側の署名者が自分の常用の鍵でなくても出す。
+    // Records whose outer layer the restored key signed when restoring from the backup (04 §8.1). Only these are published even though the outer signer is not this device's regular key.
+    private final List<byte[]> restored=new ArrayList<>();
     ManagedDhtExchange(LanGroup group,SessionManager sessions,CorePersistenceCoordinator coordinator,RevocationUnion union,
             Clock wall,Clock deadlines,LongSupplier nanos,SecureRandom random,LanRuntime.Storage storage){
         this.group=group;this.coordinator=coordinator;this.storage=storage;this.sessions=sessions;
@@ -57,6 +60,26 @@ final class ManagedDhtExchange implements AutoCloseable,ManagedDependencies {
     KeyRotationCoordinator.Result manual(List<byte[]> revoked){
         if(!allowed()||rotation==null)throw new IllegalStateException("今は操作できません");
         return rotation.manual(revoked,recipients(),storage.persistenceHooks(group));
+    }
+    /**
+     * 段階 1 の記録（{@link AdminRestore.Result} の種類 2・5）を手元の保管に入れ、公開の順に乗せる（04 §8.1）。署名の検査は保管がふだんどおり行う。
+     * <p>
+     * Puts the stage-1 records (kinds 2 and 5 of {@link AdminRestore.Result}) into the local store and into the publication order (04 §8.1). The store verifies signatures as usual.
+     *
+     * @param records 戻した鍵が外側に署名した記録。Records whose outer layer the restored key signed.
+     */
+    void restored(List<ManagedDhtRecord> records){
+        if(!allowed())return;
+        for(var record:records){
+            var status=store.accept(null,record,false);
+            if(status==DhtWire.StoreStatus.ACCEPTED||status==DhtWire.StoreStatus.DUPLICATE)restored.add(record.encode());
+        }
+        publishedBasis=null;
+    }
+    private boolean restoredRecord(ManagedDhtRecord held){
+        byte[] encoded=held.encode();
+        for(byte[] value:restored)if(Arrays.equals(value,encoded))return true;
+        return false;
     }
     void transport(RevocationRecovery value){transport=value;value.beforeSending(this::refreshSavedDelivery);}
     private void lookup(DhtId key){if(!lookups.containsKey(key)&&lookups.size()<8)lookups.put(key,new Lookup(deadlines.millis()));}
@@ -271,7 +294,7 @@ final class ManagedDhtExchange implements AutoCloseable,ManagedDependencies {
             held=store.get(key);
         }
         if(held==null)return null;publishedInners.put(key,new PublishedInner(innerDigest,held.expiresAt()));
-        return Crypto.equal(held.signer(),Crypto.ed25519Public(group.administratorSecret))?held:null;
+        return Crypto.equal(held.signer(),Crypto.ed25519Public(group.administratorSecret))||restoredRecord(held)?held:null;
     }
     private void accepted(ManagedDhtRecord value){
         coordinator.execute(CorePersistenceCoordinator.Operation.DHT_WRITE,()->{});
@@ -329,6 +352,6 @@ final class ManagedDhtExchange implements AutoCloseable,ManagedDependencies {
     @Override public void close(){
         if(closed)return;closed=true;
         if(transport!=null){transport.cancelSavedDelivery(revocationTarget,announcementTarget);transport.beforeSending(()->{});}
-        store.clear();publicationCursors.clear();publishing=false;lookups.clear();seenSessions.clear();publishedInners.clear();pageRecipients.clear();if(administration!=null)administration.close();
+        restored.clear();store.clear();publicationCursors.clear();publishing=false;lookups.clear();seenSessions.clear();publishedInners.clear();pageRecipients.clear();if(administration!=null)administration.close();
     }
 }

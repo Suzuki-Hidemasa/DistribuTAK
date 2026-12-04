@@ -457,6 +457,60 @@ class ManagedVerifierTest {
         assertTrue(state.administrators().hasEntry(pub(1)));
     }
     /**
+     * N+3（対応を変えずに版だけを進めた次の版）を受けたあとは、戻した鍵 A が署名した同じ版の N+2' を、FIND の判定・STORE・一覧の受け入れのどれでも断り、
+     * A が署名した N+3' も鎖につながらない（04 §8.1 の窓を閉じること。勝ち直しの決まりは変えていない）。
+     * <p>
+     * After N+3 (the next version that only advances the version without changing bindings) is accepted, a same-version N+2' signed by the restored key A is refused by the FIND verdict, STORE and list acceptance alike,
+     * and an N+3' signed by A does not chain either (closing the window in 04 §8.1; the win-back rule is unchanged).
+     */
+    @Test void afterNPlusThreeTheRestoredKeyCannotWinBack() {
+        var stageOne=addition(kept(1),kept(2),boundTo(3,identityX));
+        assertTrue(state.acceptAdministrators(stageOne,v->fail()));
+        var stageTwo=AdminRecords.administrators(GROUP,2,NOW,java.util.List.of(kept(2),kept(3)),secret(3));
+        assertTrue(state.acceptAdministrators(stageTwo,v->fail()));
+        // N+3: 新しい鍵が、対応を変えずに版だけを進める。
+        // N+3: the new key only advances the version without changing bindings.
+        var stageThree=AdminRecords.administrators(GROUP,3,NOW,java.util.List.of(kept(2),kept(3)),secret(3));
+        assertTrue(state.acceptAdministrators(stageThree,v->fail()));
+        // A が署名した N+2'（種類 2・5）は、古い版なので判定でも STORE でも受け入れでも通らない。
+        // N+2' signed by A (kinds 2 and 5) is an old version and passes neither the verdict, STORE nor acceptance.
+        var winBack=AdminRecords.administrators(GROUP,2,NOW+1,java.util.List.of(stageOne.binding(pub(1)),stageOne.binding(pub(2)),
+                stageOne.binding(pub(3)),boundTo(4,identityY)),secret(1));
+        assertNotEquals(ACCEPTED,judge(latestAdmins(winBack,1,1),null).status());
+        assertNotEquals(ACCEPTED,judge(history(winBack,1,1),null).status());
+        assertNotEquals(ACCEPTED,verifier.judgeStore(latestAdmins(winBack,1,1),null,memberOf(identityY)).status());
+        assertFalse(state.acceptAdministrators(winBack,v->fail()));
+        // A が署名した N+3' は、A が N+2 に無いので鎖が切れる。
+        // N+3' signed by A breaks the chain because A is not in N+2.
+        var nextByA=AdminRecords.administrators(GROUP,3,NOW+1,java.util.List.of(stageOne.binding(pub(1)),kept(2),kept(3)),secret(1));
+        assertFalse(state.continuesChain(nextByA));
+        assertNotEquals(ACCEPTED,judge(latestAdmins(nextByA,1,2),null).status());
+        assertThrows(SecurityException.class,()->state.acceptAdministrators(nextByA,v->fail()));
+        assertEquals(3,state.administrators().version());
+        assertFalse(state.administrators().hasEntry(pub(1)));
+    }
+    /**
+     * N+3 より先に N+2' を受けた端末（N+2 の位置に A を含む版がある）: 新しい鍵の N+3 はつながって受けるので、N+3 が届けばそろう。
+     * ただし同じ端末では、A が署名した N+3' も鎖につながる（勝ち直しの決まりは変えていない。04 §8.1 の残りの危険。今の動きとして固定する）。
+     * <p>
+     * A device that accepted N+2' before N+3 (its N+2 slot holds a version containing A): the new key's N+3 chains and is accepted, so the device converges once N+3 arrives.
+     * On the same device, however, an N+3' signed by A also chains (the win-back rule is unchanged; the remaining risk in 04 §8.1, pinned as the current behaviour).
+     */
+    @Test void aDeviceThatTookNPlusTwoPrimeStillConvergesOnNPlusThree() {
+        var stageOne=addition(kept(1),kept(2),boundTo(3,identityX));
+        assertTrue(state.acceptAdministrators(stageOne,v->fail()));
+        var stageTwo=AdminRecords.administrators(GROUP,2,NOW,java.util.List.of(kept(2),kept(3)),secret(3));
+        var winBack=AdminRecords.administrators(GROUP,2,NOW+1,java.util.List.of(stageOne.binding(pub(1)),stageOne.binding(pub(2)),
+                stageOne.binding(pub(3)),boundTo(4,identityY)),secret(1));
+        assertTrue(state.acceptAdministrators(stageTwo,v->fail()));
+        assertTrue(state.acceptAdministrators(winBack,v->fail()));
+        var nextByA=AdminRecords.administrators(GROUP,3,NOW+1,java.util.List.of(stageOne.binding(pub(1)),kept(2),kept(3)),secret(1));
+        assertTrue(state.continuesChain(nextByA));
+        var stageThree=AdminRecords.administrators(GROUP,3,NOW,java.util.List.of(stageTwo.binding(pub(2)),stageTwo.binding(pub(3))),secret(3));
+        assertTrue(state.acceptAdministrators(stageThree,v->fail()));
+        assertFalse(state.administrators().hasEntry(pub(1)));
+    }
+    /**
      * 必修 1 の直しの前後で変わらないこと: 手元が N の端末・N+1 の端末への再送・同じ N からの競合の N+1。
      * <p>
      * What stays the same across the fix: a device at N, a resend to a device at N+1, and a competing N+1 from the same N.

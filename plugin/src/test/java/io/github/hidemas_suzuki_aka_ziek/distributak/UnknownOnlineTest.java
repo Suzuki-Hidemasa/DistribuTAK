@@ -107,6 +107,8 @@ public class UnknownOnlineTest {
         p.a.controller.confirmUnknown(token);p.a.drain();
         LanProofRenewalTest.until(()->p.a.disk.candidateSaves>0,p.a,p.m);
         var receiver=refreshThread.get();assertNotNull(receiver);receiver.join(2000);assertFalse(receiver.isAlive());
-        assertEquals(1,p.a.disk.candidateSaves);p.close();
+        // 外した一覧の保存と、決まりで続けて出す次の版（N+3。04 §8.1）の保存の 2 回。
+        // Two saves: the removal list and the next version (N+3, 04 §8.1) published by rule right after it.
+        assertEquals(2,p.a.disk.candidateSaves);p.close();
     }
 }
