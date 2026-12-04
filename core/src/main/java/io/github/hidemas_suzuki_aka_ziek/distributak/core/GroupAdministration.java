@@ -247,12 +247,14 @@ public final class GroupAdministration implements AutoCloseable {
         var candidate=withBindings(bindings,AdminControl.approved(p.message,Math.addExact(state.administrators().version(),1)),name(peer));return candidate;
     }
     /**
-     * 管理者の対応を変えずに、一覧の版だけを 1 つ進めた候補を作る（第14段。04 §8.1）。控えから戻した端末が段階 2 の N+2 のすぐあとに N+3 を出し、
-     * 戻した鍵を含む同じ版の候補が勝ち直す窓を閉じるために使う。署名は自分の管理者の鍵で、新しい暗号方式・署名の接頭辞は使わない。
+     * 管理者の対応を変えずに、一覧の版だけを 1 つ進めた候補を作る（第14段。04 §8.1）。自分が署名した最新の版で鍵が減ったとき（段階 2 の N+2 や、ふつうの「管理者を外す」のあと）に
+     * プラグインが自動で出し、外した鍵を含む同じ版の候補が勝ち直す窓を閉じるために使う。署名は自分の管理者の鍵で、新しい暗号方式・署名の接頭辞は使わない。
+     * 対応は {@link #bindings()} と同じものを使う。自分の鍵の対応が UNKNOWN のときだけ、自分の所持証明で BOUND に重ねる（ほかの候補と同じ）。ほかの対応はそのまま写す。
      * 失効の一覧は、ほかの候補と同じく版を 1 つ進めて署名し直す。保存と公開は {@link #persist} で行う。
      * <p>
-     * Makes a candidate that only advances the list version by one, without changing administrator bindings (stage 14, 04 §8.1). A device that restored from the backup publishes N+3 right after
-     * N+2 of stage 2, to close the window in which a same-version candidate containing the restored key could win again. It is signed with this device's administrator key; no new cipher or signature prefix is used.
+     * Makes a candidate that only advances the list version by one, without changing administrator bindings (stage 14, 04 §8.1). The plugin publishes it automatically when the latest version, signed by this device,
+     * has fewer keys (after N+2 of stage 2 or after an ordinary "remove an administrator"), to close the window in which a same-version candidate containing the removed key could win again. It is signed with this device's administrator key; no new cipher or signature prefix is used.
+     * The bindings are the same as {@link #bindings()}. Only when this device's own binding is UNKNOWN is it overlaid as BOUND with its own possession proof (as with other candidates). Other bindings are copied as they are.
      * As with other candidates, the revocation list is re-signed one version higher. Saving and publishing go through {@link #persist}.
      *
      * @return 版だけを進めた候補。The candidate that only advances the version.

@@ -71,12 +71,12 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
         removeUnknown=button("対応のない管理者をすべて外す",()->controller.removeUnknown(controller.ticket()));
         rotateKey=button("グループの鍵を入れ替える",()->controller.rotateKey(controller.ticket()));
         namePeer=button("呼び名を付ける",()->controller.namePeer(controller.ticket()));
-        // 管理者の鍵の控えは、はっきり押したときだけ出す（04 §8.1）。
-        // The administrator key backup is shown only on an explicit press (04 §8.1).
         // 控えはカメラだけで読む。戻せるのはすでにメンバーの端末だけ（04 §8.1）。
         // The backup is read only with the camera. Only a device that is already a member can restore (04 §8.1).
         readBackup=button("管理者の鍵の控えを読む",()->requestScan(true));
         stageTwo=button("段階 2 へ進む",()->controller.beginStageTwo(controller.ticket()));
+        // 管理者の鍵の控えは、はっきり押したときだけ出す（04 §8.1）。
+        // The administrator key backup is shown only on an explicit press (04 §8.1).
         adminBackup=button("管理者の鍵の控えを出す",()->{hideSensitive();controller.showAdminBackup(controller.ticket(),Math.min(1024,mediaEdge()));});
         renamePeer=button("呼び名を変える",()->controller.chooseManagement(controller.ticket(),LanController.ManagementAction.RENAME));
         requestAdmin=button("管理者の権限をリクエスト",()->controller.requestAdministration(controller.ticket()));
@@ -240,7 +240,7 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
     static final String BACKUP_NOTICE="管理者の鍵の控えのQR。招待と同じく、対面の相手か、相手を確かめられる経路だけで渡してください。60秒で消えます。\n"
             +"・画面に出している間は、人に見せないでください。\n"
             +"・画面を写したときは、写した画像がAndroidのギャラリーと写真のクラウドのバックアップに残ることがあります。パスワードの管理アプリに添付したら、端末とクラウドの両方から消してください。\n"
-            +"・中身の文字列をパスワードの管理アプリに貼るときは、クリップボードに残ることがあります。";
+            +"・QRを別のアプリで読み取って、その文字列をパスワードの管理アプリに貼り付けたときは、文字列がクリップボードに残ることがあります。貼り付けたあと、クリップボードを消してください。";
     @Override public void adminBackupQr(byte[] pixels) {showQr(BACKUP_NOTICE,pixels);}
     private void showQr(String title,byte[] pixels) {
         try {

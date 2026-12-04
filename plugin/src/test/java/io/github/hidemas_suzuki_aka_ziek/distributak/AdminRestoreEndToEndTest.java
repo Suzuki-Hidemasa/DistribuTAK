@@ -53,6 +53,9 @@ public class AdminRestoreEndToEndTest {
             assertNotNull(p.m.ui.confirmation);
             p.m.controller.confirmManagement(p.m.ui.confirmation);p.m.drain();
             assertTrue(group(p.m).keyVersion>keyVersion);
+            // 元の端末も、戻した端末が入れ替えた鍵を受ける。
+            // The original device also receives the key that the restored device rotated.
+            LanProofRenewalTest.until(()->group(p.a).keyVersion==group(p.m).keyVersion,p.a,p.m);
             for(String line:p.m.logs)assertFalse(line.contains("admin-key"));
         }
     }

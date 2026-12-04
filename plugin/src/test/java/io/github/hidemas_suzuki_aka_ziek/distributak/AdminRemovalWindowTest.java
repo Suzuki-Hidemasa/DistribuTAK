@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package io.github.hidemas_suzuki_aka_ziek.distributak;
+
+import io.github.hidemas_suzuki_aka_ziek.distributak.core.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.Test;
+import static org.junit.Assert.*;
+
+/**
+ * 鍵を外した版のあとに、版を 1 つだけ進めて同じ版の勝ち直しの窓を閉じる決まり（N+3。04 §8.1・§4.5。2026-12-05 の利用者の決定）と、
+ * 段階 2 の待ち・戻した鍵の覚えの扱い。
+ * <p>
+ * The rule that, after a version that removed keys, advances the version by exactly one to close the same-version win-back window (N+3, 04 §8.1 and §4.5, the user's decision of 2026-12-05),
+ * and the handling of the stage-2 wait and of the restored-key memory.
+ */
+public class AdminRemovalWindowTest {
+    static LanGroup group(LanControllerHarness h)throws Exception{return UnknownOnlineTest.group(h);}
+    static long version(LanControllerHarness h)throws Exception{return group(h).state.administrators().version();}
+    static void ticks(int count,LanControllerHarness... nodes){for(int i=0;i<count;i++)for(var node:nodes)node.tick();}
+    /**
+     * 段階 1 を終え、元の端末も N+1 を受けたところまで進める。
+     * <p>
+     * Runs stage 1 until the original device has also accepted N+1.
+     */
+    static long restored(UnknownOnlineTest.Pair p)throws Exception{
+        long n=version(p.m);
+        AdminRestoreStageOneTest.restore(p,AdminRestoreStageOneTest.backupOf(p.a));
+        LanProofRenewalTest.until(()->version(p.a)==n+1,p.a,p.m);
+        return n;
+    }
+    static int count(String text){
+        var matcher=java.util.regex.Pattern.compile(LanController.STAGE_TWO_PEERS+"(\\d+) 件").matcher(text);
+        assertTrue(text,matcher.find());return Integer.parseInt(matcher.group(1));
+    }
+    static void confirmStageTwo(UnknownOnlineTest.Pair p)throws Exception{
+        // 証明書を出し直すには、前の発行より時計が進んでいる必要がある（試験の時計は止まっている）。
+        // Reissuing certificates needs the clock to be past the previous issue (the test clock is fixed).
+        p.wall.now.incrementAndGet();
+        p.m.ui.confirmation=null;
+        p.m.controller.beginStageTwo(p.m.controller.ticket());p.m.drain();
+        assertNotNull(p.m.ui.confirmation);
+        p.m.controller.confirmManagement(p.m.ui.confirmation);p.m.drain();
+    }
+
+    @Test public void ordinaryRemovalIsFollowedByExactlyOneMoreVersion()throws Exception{
+        try(var p=new UnknownOnlineTest.Pair()){
+            long n=version(p.a);
+            p.a.controller.confirmUnknown(p.ask());p.a.drain();
+            LanProofRenewalTest.until(()->version(p.a)==n+2,p.a,p.m);
+            LanProofRenewalTest.until(()->version(p.m)==n+2,p.a,p.m);
+            // N+3 は対応を変えない。そのあとは鍵が減っていないので、もう出さない。
+            // N+3 does not change bindings. Afterwards no key was removed, so nothing more is published.
+            var removal=group(p.a).state.administratorsAt(n+1);var next=group(p.a).state.administrators();
+            assertEquals(removal.entries().size(),next.entries().size());
+            for(byte[] key:removal.entries())assertTrue(next.hasEntry(key));
+            ticks(30,p.a,p.m);
+            assertEquals(n+2,version(p.a));assertEquals(n+2,version(p.m));
+            try(var saved=p.a.disk.load(p.wall)){assertEquals(n+2,saved.state.administrators().version());}
+        }
+    }
+    @Test public void stageTwoPublishesNPlusThreeAndDoesNotShowCancellation()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            long n=restored(p);
+            confirmStageTwo(p);
+            LanProofRenewalTest.until(()->version(p.m)==n+3,p.a,p.m);
+            LanProofRenewalTest.until(()->version(p.a)==n+3,p.a,p.m);
+            ticks(30,p.a,p.m);
+            assertEquals(n+3,version(p.m));
+            for(String text:p.m.ui.statusTexts)assertFalse(text.contains("操作を取り消しました"));
+            assertTrue(p.m.ui.last.text.contains("次の版も出しました"));
+        }
+    }
+    /**
+     * N+3 の保存の前に失敗しても、N+2 は残り、取り消しの文は出ない。少し待つと自動で出し直す。
+     * <p>
+     * If N+3 fails before its save, N+2 stays and no cancellation text is shown. After a short wait it is published again automatically.
+     */
+    @Test public void failureBeforeSavingNPlusThreeRetriesAutomatically()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            long n=restored(p);
+            var failNext=new AtomicBoolean();var failing=new AtomicBoolean(true);
+            p.m.disk.afterCandidateSave=snapshot->failNext.set(true);
+            p.m.disk.beforeCandidateSave=()->{if(failNext.get()&&failing.get())throw new IllegalStateException("保存の前に中断しました");};
+            confirmStageTwo(p);
+            LanProofRenewalTest.until(()->version(p.m)==n+2&&p.m.ui.last.text.contains("次の版を出せませんでした"),p.a,p.m);
+            assertNotNull(p.m.endpoint());
+            assertFalse((boolean)LanControllerHarness.field(p.m.controller,"committedNotApplied"));
+            for(String text:p.m.ui.statusTexts)assertFalse(text.contains("操作を取り消しました"));
+            ticks(5,p.m);
+            assertEquals(n+2,version(p.m));
+            failing.set(false);
+            p.m.offset.addAndGet(LanController.WINDOW_RETRY_NANOS);
+            LanProofRenewalTest.until(()->version(p.m)==n+3,p.a,p.m);
+            LanProofRenewalTest.until(()->version(p.a)==n+3,p.a,p.m);
+        }
+    }
+    /**
+     * N+3 の保存のあとに失敗したら、ほかの管理の操作と同じく通信を止める。読み直すと N+3 がある。
+     * <p>
+     * If N+3 fails after its save, the network stops as with other management operations. Reloading shows N+3.
+     */
+    @Test public void failureAfterSavingNPlusThreeStops()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            long n=restored(p);
+            var saves=new java.util.concurrent.atomic.AtomicInteger();
+            p.m.disk.afterCandidateSave=snapshot->{if(saves.incrementAndGet()==2)throw new IllegalStateException("保存のあとに中断しました");};
+            confirmStageTwo(p);
+            LanProofRenewalTest.until(()->p.m.endpoint()==null,p.a,p.m);
+            assertTrue((boolean)LanControllerHarness.field(p.m.controller,"committedNotApplied"));
+            try(var saved=p.m.disk.load(p.wall)){assertEquals(n+3,saved.state.administrators().version());}
+        }
+    }
+    /**
+     * N+2 のあと N+3 を出す前に ATAK が終わっても、起動し直すと決まりで N+3 を出し、元の端末にも届く。
+     * <p>
+     * If ATAK ends after N+2 but before N+3, the rule publishes N+3 after a restart, and it reaches the original device too.
+     */
+    @Test public void restartAfterNPlusTwoPublishesNPlusThree()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            long n=restored(p);
+            var failNext=new AtomicBoolean();
+            p.m.disk.afterCandidateSave=snapshot->failNext.set(true);
+            p.m.disk.beforeCandidateSave=()->{if(failNext.get())throw new IllegalStateException("保存の前に中断しました");};
+            confirmStageTwo(p);
+            LanProofRenewalTest.until(()->version(p.m)==n+2&&p.m.ui.last.text.contains("次の版を出せませんでした"),p.a,p.m);
+            LanProofRenewalTest.until(()->version(p.a)==n+2,p.a,p.m);
+            p.m.controller.close();p.m.drain();
+            p.m.disk.afterCandidateSave=null;p.m.disk.beforeCandidateSave=null;
+            try(var again=new LanControllerHarness(p.m.disk,CotPort.NONE,p.wall)){
+                LanProofRenewalTest.until(()->version(again)==n+3,p.a,again);
+                LanProofRenewalTest.until(()->version(p.a)==n+3,p.a,again);
+                ticks(30,p.a,again);
+                assertEquals(n+3,version(again));
+            }
+        }
+    }
+    @Test public void waitTextAfterTheLimitAndConsistentCounts()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            restored(p);
+            ticks(3,p.a,p.m);
+            assertTrue(p.m.ui.last.text.contains("段階 2 を待っています。切り替えを待つ接続中の相手: 1 件"));
+            assertFalse(p.m.ui.last.text.contains("600 秒"));
+            // 確かめの画面の件数も、同じ時点の待ちの文と同じ数え方になる。
+            // The count on the confirmation screen uses the same counting as the wait text at the same moment.
+            p.wall.now.incrementAndGet();
+            p.m.controller.beginStageTwo(p.m.controller.ticket());p.m.drain();
+            String confirmText=p.m.ui.managementTexts.get(p.m.ui.managementTexts.size()-1);
+            assertTrue(confirmText,confirmText.contains("切り替えを待つ接続中の相手: 1 件"));
+            p.m.controller.cancelManagement();p.m.drain();
+            p.m.offset.addAndGet(LanController.STAGE_TWO_WAIT_NANOS);
+            ticks(1,p.m);
+            assertTrue(p.m.ui.last.text.contains("待ちの上限（600 秒）を過ぎました"));
+            // 自動では進まない。
+            // It does not proceed automatically.
+            assertTrue(p.m.ui.last.stageTwo);
+            // 上限を過ぎた時点でも、待ちの文と確かめの画面の件数は同じ。
+            // Even after the limit, the wait text and the confirmation screen show the same count.
+            int waiting=count(p.m.ui.last.text);
+            p.m.controller.beginStageTwo(p.m.controller.ticket());p.m.drain();
+            assertEquals(waiting,count(p.m.ui.managementTexts.get(p.m.ui.managementTexts.size()-1)));
+        }
+    }
+    /**
+     * 元の端末がいないときの段階 2（今の動きとして固定する）: 保存した相手の証明書（元の端末のもの）が戻した鍵の署名なので、
+     * N+2 では所属を保存できず、段階 2 は取り消される。版は N+1 のままで、段階 2 のボタンは残る（元の端末が戻ったときに進められるかは確かめていない。04 §8.1 の未決）。
+     * <p>
+     * Stage 2 without the original device (pinned as the current behaviour): the saved peer certificate (the original device's) is signed by the restored key,
+     * so the membership cannot be saved at N+2 and stage 2 is cancelled. The version stays at N+1 and the stage-2 button remains (whether it can proceed once the original device is back is not verified; open item in 04 §8.1).
+     */
+    @Test public void stageTwoWithoutTheOriginalDeviceIsCancelled()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            long n=restored(p);
+            p.a.controller.close();p.a.drain();
+            // つなぎ直して、元の端末とのセッションが無い状態にする（開始時に接続中の相手は、手順が待ち続けるため）。
+            // Reconnect so that there is no session with the original device (the procedure keeps waiting for peers connected at its start).
+            p.m.controller.disconnect();p.m.drain();
+            p.m.controller.connect();p.m.drain();
+            LanProofRenewalTest.until(()->p.m.ui.last.stageTwo&&p.m.ui.last.text.contains("切り替えを待つ接続中の相手: 0 件"),p.m);
+            confirmStageTwo(p);
+            LanProofRenewalTest.until(()->p.m.ui.last.text.contains("操作を取り消しました"),p.m);
+            ticks(5,p.m);
+            assertEquals(n+1,version(p.m));assertTrue(p.m.ui.last.stageTwo);assertNotNull(p.m.endpoint());
+        }
+    }
+    /**
+     * 新しい鍵が一覧から外れたら（競合の N+1 に負けた・ほかの管理者が外した）、戻した鍵の覚えを消し、段階 2 のボタンと文を出さない。
+     * <p>
+     * When the new key leaves the list (lost to a competing N+1 or removed by another administrator), the restored-key memory is cleared and the stage-2 button and text are hidden.
+     */
+    @Test public void newKeyLeavingTheListForgetsTheRestoredKey()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            long n=restored(p);
+            ticks(2,p.m);assertTrue(p.m.ui.last.stageTwo);
+            // A の秘密を持つ者が、新しい鍵を外した N+2 を作る（A は N+1 にいるので鎖はつながる）。
+            // Someone holding A's secret builds N+2 that removes the new key (A is in N+1, so the chain holds).
+            var m=group(p.m);var current=m.state.administrators();
+            byte[] aSecret=group(p.a).administratorSecret;byte[] aKey=Crypto.ed25519Public(aSecret);
+            var removal=AdminRecords.administrators(m.groupId,n+2,p.wall.millis(),java.util.List.of(current.binding(aKey)),aSecret);
+            assertTrue(m.state.acceptAdministrators(removal,v->fail()));
+            ticks(2,p.m);
+            assertNull(LanControllerHarness.field(p.m.controller,"restoredKey"));
+            assertFalse(p.m.ui.last.stageTwo);assertFalse(p.m.ui.last.text.contains("段階 2 を待っています"));
+            p.m.controller.beginStageTwo(p.m.controller.ticket());p.m.drain();
+            assertNull(p.m.ui.confirmation);
+        }
+    }
+    /**
+     * 通信を止めてつなぎ直しても、段階 2 の待ちは残る。消去すると消える。
+     * <p>
+     * The stage-2 wait survives stopping and reconnecting the network. Erasing clears it.
+     */
+    @Test public void reconnectKeepsAndEraseClearsTheStageTwoWait()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            restored(p);
+            p.m.controller.disconnect();p.m.drain();
+            assertNull(p.m.endpoint());assertFalse(p.m.ui.last.stageTwo);
+            p.m.controller.connect();p.m.drain();
+            LanProofRenewalTest.until(()->p.m.ui.last.stageTwo,p.a,p.m);
+            assertNotNull(LanControllerHarness.field(p.m.controller,"restoredKey"));
+            p.m.controller.erase();p.m.drain();
+            assertNull(LanControllerHarness.field(p.m.controller,"restoredKey"));
+            assertTrue(((java.util.List<?>)LanControllerHarness.field(p.m.controller,"restoredRecords")).isEmpty());
+        }
+    }
+    /**
+     * 画素から読んだ控えの文字列の本体は、どちらの端末の記録・状態の文にも出ない（AC#6）。
+     * <p>
+     * The body of the backup string read from the pixels appears in neither device's log nor status text (AC#6).
+     */
+    @Test public void backupBodyNeverAppearsInLogsOrStatus()throws Exception{
+        try(var p=AdminRestoreStageOneTest.ready()){
+            p.a.controller.showAdminBackup(p.a.controller.ticket(),512);p.a.drain();
+            String text=InvitationQr.decode(p.a.ui.backupPixels,512,512,value->value);
+            String body=text.substring(text.indexOf('#')+1);
+            assertTrue(body.length()>32);
+            AdminRestoreStageOneTest.restore(p,AdminBackupScreenTest.read(p.a.ui.backupPixels));
+            ticks(5,p.a,p.m);
+            for(var node:java.util.List.of(p.a,p.m)){
+                for(String line:node.logs)assertFalse(line.contains(body));
+                for(String status:node.ui.statusTexts)assertFalse(status.contains(body));
+            }
+        }
+    }
+}

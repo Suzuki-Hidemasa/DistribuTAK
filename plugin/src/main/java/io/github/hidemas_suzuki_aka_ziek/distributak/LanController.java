@@ -637,6 +637,9 @@ final class LanController implements AutoCloseable {
     // 戻した鍵の公開鍵。段階 2 で外す（04 §8.1）。
     // The restored key's public key, removed in stage 2 (04 §8.1).
     private byte[] restoredKey;
+    // 戻したグループの ID。グループが変わったら覚えを消す。
+    // The ID of the group restored into. The memory is cleared when the group changes.
+    private byte[] restoredGroup;
     /**
      * 管理者の鍵の控えから管理者の席を戻す（第14段の段階 1。04 §8.1）。核の {@link AdminRestore#prepare} が版 N+1 と記録を作り、
      * 新しい鍵の秘密と N+1 を 1 回の保存に入れてから状態に入れ、そのあとで記録を出す（先に出して落ちると席を失うため）。
@@ -665,51 +668,139 @@ final class LanController implements AutoCloseable {
     // 段階 2 の前に名簿を埋める待ちの上限（仮に 600 秒。04 §8.1 の利用者の決定）。過ぎたら押すよう促す。自動では進めない。
     // Upper bound of the wait to fill the directory before stage 2 (provisionally 600 s, the user's decision in 04 §8.1). After it, the screen prompts a press; it does not proceed automatically.
     static final long STAGE_TWO_WAIT_NANOS=600_000_000_000L;
+    // 次の版（N+3）を保存の前に出せなかったとき、自動で出し直すまでの間（04 §8.1）。
+    // Interval before automatically retrying the next version (N+3) after it failed before its save (04 §8.1).
+    static final long WINDOW_RETRY_NANOS=60_000_000_000L;
+    // 段階 2 の待ちと確認で、件数の前に置く文。どちらも同じ数え方（戻した鍵が署名した証明書を持ち、認証済みで接続中の相手）にする。
+    // Text placed before the count in the stage-2 wait and confirmation. Both count the same way (authenticated connected peers whose certificate the restored key signed).
+    static final String STAGE_TWO_PEERS="切り替えを待つ接続中の相手: ";
     private long restoredAt;
     private boolean stageTwo;
+    // 段階 2 の N+2 を出し終え、次の版（N+3）を待つ間 true。成功の文に使う。
+    // True after stage 2 published N+2 while waiting for the next version (N+3). Used for the success text.
+    private boolean stageTwoFinished;
+    // 次の版を保存の前に出せなかったときの、次に試す時刻の起点。
+    // Base time for the next attempt after the next version failed before its save.
+    private boolean windowRetry;private long windowRetryAt;
     /**
-     * 段階 2 を始める（04 §8.1）。既存の「管理者を外す」手順で、戻した鍵を外す N+2 の確認へ進む。確かめて進むと、N+2 のすぐあとに N+3 を出す。
+     * 段階 2 を始める（04 §8.1）。既存の「管理者を外す」手順で、戻した鍵を外す N+2 の確認へ進む。N+2 を出したあとは、決まり（{@link #closeRemovalWindow}）で N+3 を出す。
      * <p>
-     * Starts stage 2 (04 §8.1). With the existing "remove an administrator" procedure, it moves to the confirmation of N+2, which removes the restored key. After confirmation, N+3 is published right after N+2.
+     * Starts stage 2 (04 §8.1). With the existing "remove an administrator" procedure, it moves to the confirmation of N+2, which removes the restored key. After N+2, the rule ({@link #closeRemovalWindow}) publishes N+3.
      *
      * @param ticket 押した画面の札。The ticket of the screen that was pressed.
      */
     void beginStageTwo(Ticket ticket){submit(()->{
         requireTicket(ticket);requireReady();requireGroup();
-        if(restoredKey==null||group==null||!group.isAdministrator()||endpoint==null||managedSessions==null||!managementActive()
-                ||preparation!=null||managementPending!=null||!group.state.administrators().hasEntry(restoredKey))throw new Unavailable("今は段階 2 へ進めません");
+        if(!stageTwoReady()||endpoint==null||managedSessions==null||!managementActive()
+                ||preparation!=null||managementPending!=null)throw new Unavailable("今は段階 2 へ進めません");
         beginPreparation(ticket,0,false,List.of(restoredKey.clone()),false);
         stageTwo=true;Object token=confirmation;int online=preparation.preparation.incomplete();
-        String text="戻した鍵を管理者から外し、続けて次の版を出します。\n接続中で切り替えを待つ相手: "+online+" 件。名簿に無い相手は、あとで入り直しが要ります。";
+        String text="戻した鍵を管理者から外します。外したあと、自動で次の版も出します。\n"+STAGE_TWO_PEERS+online+" 件。ほかの相手は、あとで入り直しが要ります。";
         main.accept(()->{if(confirmation==token&&accepts(ticket))ui.confirmManagement(token,"段階 2 へ進みますか",text);});
     });}
-    // N+2 のすぐあとに、対応を変えずに版だけを進めた N+3 を出す（04 §8.1 の利用者の決定）。
-    // Right after N+2, publish N+3, which only advances the version without changing bindings (the user's decision in 04 §8.1).
-    private void advanceAfterStageTwo()throws Exception{
-        restoredKey=null;restoredRecords=List.of();
+    // 段階 2 の N+2 を出し終えた。戻した鍵の覚えを消し、N+3 は決まりに任せる（04 §8.1）。
+    // Stage 2 published N+2. Forget the restored key and leave N+3 to the rule (04 §8.1).
+    private void finishStageTwo(){
+        forgetRestored();stageTwoFinished=true;log("LAN_ADMIN_RESTORE_STAGE_TWO");
+        message="戻した鍵を管理者から外しました。続けて次の版を出します";
+    }
+    /**
+     * 鍵を外した版の窓が開いているか（04 §8.1・§4.5。2026-12-05 の利用者の決定）。手元の最新の版が形式 2 で、自分の管理者の鍵が署名し、
+     * 自分の鍵が載っていて、手元にある直前の版の鍵のどれかが最新の版に無いとき true。直前の版を持たないときは false。
+     * N+3 を出すと、最新の版は N+3 で鍵は減っていないので false に戻る（何度も出さない）。
+     * <p>
+     * Whether the window of a version that removed keys is open (04 §8.1 and §4.5, the user's decision of 2026-12-05). True when the latest local version is format 2,
+     * is signed by this device's administrator key, lists this device's key, and lacks some key of the directly preceding version held locally. False when that preceding version is not held.
+     * After N+3 is published, the latest version is N+3 with no key removed, so it becomes false again (it is not published repeatedly).
+     */
+    private boolean removalWindowOpen(){
+        if(group==null||!group.isAdministrator())return false;
+        var latest=group.state.administrators();byte[] own=Crypto.ed25519Public(group.administratorSecret);
+        if(latest.format()!=2||latest.version()<1||!latest.hasEntry(own)||!Crypto.equal(latest.signer(),own))return false;
+        var previous=group.state.administratorsAt(latest.version()-1);
+        if(previous==null)return false;
+        for(byte[] key:previous.entries())if(!latest.hasEntry(key))return true;
+        return false;
+    }
+    /**
+     * 決まりで次の版（N+3）を出す（04 §8.1）。窓が開いていて、管理の操作をしていないときだけ、核の {@link GroupAdministration#advanceVersion} で
+     * 対応を変えずに版を 1 つ進め、保存してから出す。段階 2 のあとも、ふつうの「管理者を外す」のあとも、起動し直したあとも同じ決まりで動く。
+     * 保存の前に失敗したら、{@link #WINDOW_RETRY_NANOS} のあとで出し直す。保存のあとに失敗したら、ほかの管理の操作と同じく通信を止める。
+     * <p>
+     * Publishes the next version (N+3) by rule (04 §8.1). Only when the window is open and no management operation is in progress does it advance the version by one with the core
+     * {@link GroupAdministration#advanceVersion}, without changing bindings, save it and publish it. The same rule works after stage 2, after an ordinary "remove an administrator" and after a restart.
+     * After a failure before the save, it retries after {@link #WINDOW_RETRY_NANOS}. After a failure after the save, it stops the network as other management operations do.
+     */
+    private void closeRemovalWindow(){
+        if(endpoint==null||managedSessions==null||!managementActive()||preparation!=null||managementPending!=null||recoveringNetwork
+                ||committedNotApplied||storageStopped||!permits(CorePersistenceCoordinator.Operation.ADMINISTRATION)||!removalWindowOpen())return;
+        long now=runtime.nanos.getAsLong();
+        if(windowRetry&&now>=windowRetryAt&&now-windowRetryAt<WINDOW_RETRY_NANOS)return;
+        boolean[] saved={false};long before=group.saveSeq;
         try(var service=administration()){
-            var candidate=service.advanceVersion();boolean[] saved={false};long before=group.saveSeq;
-            try{synchronized(managedSessions){saving(()->{
+            var candidate=service.advanceVersion();
+            synchronized(managedSessions){saving(()->{
                 service.persist(candidate,snapshot->{store.persistenceHooks(group).save(snapshot);saved[0]=true;},value->{});return null;
-            });}}
-            catch(Exception failure){
-                if(saved[0]||group.saveSeq>before)stopCommittedPreparation();else message="戻した鍵は外しました。次の版を出せませんでした";
-                return;
-            }
+            });}
+        }catch(Exception failure){
+            if(saved[0]||group.saveSeq>before){stageTwoFinished=false;stopCommittedPreparation();return;}
+            windowRetry=true;windowRetryAt=now;log("LAN_ADMIN_NEXT_VERSION_FAILED");
+            message=(stageTwoFinished?"戻した鍵は外しました。":"")+"次の版を出せませんでした。しばらくして自動で出し直します";
+            return;
         }
-        log("LAN_ADMIN_RESTORE_COMPLETED");message="戻した鍵を外し、次の版も出しました";
+        windowRetry=false;log("LAN_ADMIN_NEXT_VERSION");
+        if(stageTwoFinished){stageTwoFinished=false;message="戻した鍵を外し、次の版も出しました";}
+    }
+    // 戻した鍵の覚え（公開鍵と段階 1 の記録）を消す。消去・管理者から外れたとき・段階 2 を終えたときに呼ぶ。
+    // Clear the restored-key memory (public key and stage-1 records). Called on erase, on removal from the administrators and when stage 2 ends.
+    private void forgetRestored(){restoredKey=null;restoredGroup=null;restoredRecords=List.of();}
+    // 戻した鍵の覚えが今の状態に合わなくなったら消す（別のグループ・自分が管理者でない・自分の鍵か戻した鍵が最新の一覧に無い）。
+    // 競合の N+1 に負けたとき・ほかの管理者が外したときもここで消える。所属を一時的に手放している間（group が null）は残す。
+    // Clear the restored-key memory when it no longer fits the state (another group, not an administrator, or our key or the restored key missing from the latest list).
+    // Losing to a competing N+1 or being removed by another administrator also clears it here. It is kept while the membership is temporarily released (group is null).
+    private void pruneRestored(){
+        if(restoredKey==null||group==null)return;
+        if(!Arrays.equals(restoredGroup,group.groupId)||!stageTwoReady())forgetRestored();
+    }
+    // 自分が管理者で、自分の鍵と戻した鍵が最新の一覧にあるときだけ、段階 2 のボタンと文を出す。
+    // Show the stage-2 button and text only when this device is an administrator and both its key and the restored key are in the latest list.
+    private boolean stageTwoReady(){
+        if(restoredKey==null||group==null||!group.isAdministrator())return false;
+        var latest=group.state.administrators();
+        return latest.hasEntry(Crypto.ed25519Public(group.administratorSecret))&&latest.hasEntry(restoredKey);
+    }
+    // 段階 2 の手順（Preparation）が待つ相手と同じ数え方: 認証済みで接続中の相手のうち、証明書を戻した鍵が署名したもの。
+    // Same count as the peers the stage-2 procedure (Preparation) waits for: authenticated connected peers whose certificate the restored key signed.
+    private int stageTwoPeers(){
+        int peers=0;byte[] self=group.id();
+        for(var peer:endpoint.knownPeers()){
+            var certificate=peer.certificate();byte[] id=Crypto.blake2s(certificate.field(0));
+            if(!Crypto.equal(id,self)&&managedSessions.verifiedSession(id)!=null&&Crypto.equal(certificate.signer(),restoredKey))peers++;
+        }
+        return peers;
     }
     private String stageTwoText(){
-        if(restoredKey==null||endpoint==null||managedSessions==null)return "";
-        int peers=0;for(var peer:endpoint.knownPeers())if(managedSessions.verifiedSession(Crypto.blake2s(peer.certificate().field(0)))!=null)peers++;
+        if(!stageTwoReady()||endpoint==null||managedSessions==null)return "";
         long waited=runtime.nanos.getAsLong()-restoredAt;
-        return "\n段階 2 を待っています。名簿に載せられる接続中の相手: "+peers+" 件"
+        return "\n段階 2 を待っています。"+STAGE_TWO_PEERS+stageTwoPeers()+" 件"
                 +(waited<0||waited>=STAGE_TWO_WAIT_NANOS?"\n待ちの上限（600 秒）を過ぎました。段階 2 へ進むを押してください":"");
+    }
+    // 一覧に、新しい鍵が自分の身元に BOUND で載っているか。
+    // Whether the list holds the new key BOUND to this device's identity.
+    private boolean restoredKeyBound(AdminRecords.Record list,AdminRestore.Result result){
+        byte[] secret=result.newAdministratorSecret();
+        try{
+            var binding=list.binding(Crypto.ed25519Public(secret));
+            return binding!=null&&binding.state()==AdminBinding.State.BOUND&&Crypto.equal(binding.memberId(),group.id());
+        }finally{Crypto.wipe(secret);}
     }
     private void saveRestored(AdminRestore.Result result,byte[] key)throws Exception{
         var service=incoming();boolean[] saved={false};long before=group.saveSeq;
         try{
             var candidate=service.received(result.administrators(),group.state.revocations());
+            // 受け入れた結果に新しい鍵が自分の身元で載っていなければ（別の N+1 に負けたなど）、秘密を保存せずに断る。
+            // If the accepted result does not hold the new key bound to our identity (for example another N+1 won), refuse without saving the secret.
+            if(!restoredKeyBound(candidate.administrators(),result))throw new Unavailable(RESTORE_UNAVAILABLE);
             // 新しい鍵の秘密と N+1 を同じ保存に入れる。状態に入れるのは保存のあと（AdminState.applyCandidate）。
             // Put the new key's secret and N+1 in the same save. The state takes them only after the save (AdminState.applyCandidate).
             synchronized(managedSessions){saving(()->{
@@ -720,6 +811,7 @@ final class LanController implements AutoCloseable {
                     finally{Crypto.wipe(secret);}
                 },value->{});return null;
             });}
+            if(!restoredKeyBound(group.state.administrators(),result))throw new IllegalStateException("戻しを適用できません");
         }catch(Exception failure){
             if(saved[0]||group.saveSeq>before){committedNotApplied=true;storageStopped=true;reconnect.stop();throw new IllegalStateException("戻しを完了できません");}
             throw new Unavailable(RESTORE_UNAVAILABLE);
@@ -728,7 +820,8 @@ final class LanController implements AutoCloseable {
         // 一般メンバーとして作った管理操作を捨て、新しい鍵で作り直させる。
         // Drop the administration made as an ordinary member so that it is rebuilt with the new key.
         clearAdministration();
-        restoredRecords=List.of(result.latestRecord(),result.historyRecord());restoredKey=key.clone();restoredAt=runtime.nanos.getAsLong();
+        restoredRecords=List.of(result.latestRecord(),result.historyRecord());restoredKey=key.clone();restoredGroup=group.groupId.clone();
+        restoredAt=runtime.nanos.getAsLong();
         refreshManagement=true;log("LAN_ADMIN_RESTORED");
         message="管理者の鍵を戻しました。名簿がそろったら、段階 2 へ進むを押してください";
     }
@@ -737,10 +830,10 @@ final class LanController implements AutoCloseable {
     static final String BACKUP_UNAVAILABLE="管理者の鍵の控えを出せません";
     /**
      * 管理者の鍵の控えを QR の画素にして、秘密の窓へ出す（第14段。04 §8.1）。出せるのは一覧に BOUND で載る自分の鍵だけ（核の {@link AdminKeyBackup#export}）。
-     * 控えの文字列はこのメソッドの中だけで使い、記録・状態の文・main には画素だけを渡す。
+     * 控えの文字列はこのメソッドの中だけで使い、記録・状態の文・main には画素だけを渡す。状態の文は、画面に出したあとで変える。
      * <p>
      * Turns the administrator key backup into QR pixels and shows it in a secure window (stage 14, 04 §8.1). Only one's own key listed as BOUND can be exported (core {@link AdminKeyBackup#export}).
-     * The backup string is used only inside this method, and only the pixels reach the log, the status text and main.
+     * The backup string is used only inside this method, and only the pixels reach the log, the status text and main. The status text changes only after it is on screen.
      *
      * @param ticket 押した画面の札。The ticket of the screen that was pressed.
      * @param imageSide 画像の一辺。The side of the image.
@@ -753,12 +846,13 @@ final class LanController implements AutoCloseable {
         catch(IllegalArgumentException|com.google.zxing.WriterException refused){throw new Unavailable(BACKUP_UNAVAILABLE);}
         long epoch=generation.get();
         main.accept(()->{
+            boolean shown=false;
             try{
                 if(stopped||epoch!=generation.get()||!accepts(ticket))return;
-                ui.adminBackupQr(pixels);log("LAN_ADMIN_BACKUP_SHOWN");
+                ui.adminBackupQr(pixels);shown=true;log("LAN_ADMIN_BACKUP_SHOWN");
             }finally{Crypto.wipe(pixels);}
+            if(shown)enqueue(()->{if(epoch==generation.get()){message="管理者の鍵の控えを表示しました。60秒で消えます";publish();}});
         });
-        message="管理者の鍵の控えを表示しました。60秒で消えます";
     });}
     private GroupAdministration administration(){
         boolean legacyMember=group.certificate.format()==1&&!group.state.administrators().hasAdminBindings()
@@ -1139,11 +1233,15 @@ final class LanController implements AutoCloseable {
             var ticket=preparationTicket;int side=invitationSide;boolean individual=individualRemoval,stage=stageTwo;
             cancelPreparation();
             if(invitation)displayPreparedInvitation(ticket,side);
-            else if(stage)advanceAfterStageTwo();
+            else if(stage)finishStageTwo();
             else message=individual?"管理者から外しました":"対応のない管理者をすべて外しました";
             publish();
         }catch(RuntimeException failure){
-            cancelPreparation();message=invitation?"招待を止めました。形式の切り替えを確かめてください":"操作を取り消しました。切り替えを完了できません";publish();
+            // 一覧を保存したあとで止まったときは、取り消したとは書かない（04 §8.1）。
+            // When it stopped after the list was saved, do not say it was cancelled (04 §8.1).
+            boolean committed=committedNotApplied;
+            cancelPreparation();message=committed?"管理者の一覧は保存しました。続きを完了できないため、通信を止めました"
+                    :invitation?"招待を止めました。形式の切り替えを確かめてください":"操作を取り消しました。切り替えを完了できません";publish();
         }
     }
     /**
@@ -1413,7 +1511,7 @@ final class LanController implements AutoCloseable {
             if(cfg.management!=null)cfg.management.transport(recovery);
             if(cfg.management!=null){
                 cfg.management.beforeAdministrators(this::saveGrantedAdministration);
-                cfg.management.administratorRemoved(()->{clearAdministration();cancelPreparation();});
+                cfg.management.administratorRemoved(()->{clearAdministration();cancelPreparation();forgetRestored();});
                 if(!restoredRecords.isEmpty())cfg.management.restored(restoredRecords);
             }
             final LanDht created;
@@ -1444,6 +1542,7 @@ final class LanController implements AutoCloseable {
         generation.incrementAndGet();
         try{store=runtime.stores.erase(this::stopNetwork,this::releaseGroup);}
         finally{stopNetwork();releaseGroup();}
+        forgetRestored();
         if(wifi==null)wifi=runtime.network.open(()->enqueue(this::networkChanged));
         savedMember=false;savedAdmin=false;administrator=false;publicGroup="";certificateExpired=keyMissed=revokedPeerForgotten=false;storageWarning="";syncUidLimitReached=false;externalLimitReached=false;loadedExternal=null;
         ready=selfCheckPassed;storageStopped=false;invalidStopMarker=false;committedNotApplied=false;recoveryUnavailable=false;joining=false;tx=rx=reject=0;message="消去しました。グループを作るか、新しい招待を読んでください";
@@ -1574,6 +1673,7 @@ final class LanController implements AutoCloseable {
         }
         pollNaming();
         pollPreparation();
+        closeRemovalWindow();
         if(persistence!=null&&persistence.state()==CorePersistenceCoordinator.State.STORAGE_FAILED){
             storageStopped=true;reconnect.stop();message="保存がいっぱい";stopNetwork();
         }
@@ -1827,7 +1927,7 @@ final class LanController implements AutoCloseable {
         if(recoveringNetwork&&recoveryCannotContinue())recoveryUnavailable=true;
         if(persistence!=null&&persistence.stopReason()==CorePersistenceCoordinator.StopReason.COMMITTED_NOT_APPLIED)committedNotApplied=true;
         cancelPreparation();
-        clearAdministration();refreshManagement=false;
+        clearAdministration();refreshManagement=false;windowRetry=false;stageTwoFinished=false;
         if(recovery!=null){recovery.close();recovery=null;}
         if(roster!=null){roster.close();roster=null;}managedSessions=null;recoveringNetwork=false;
         persistence=null;managementUnion=null;managementClock=null;joining=false;proofRequests.close();
@@ -1854,7 +1954,7 @@ final class LanController implements AutoCloseable {
     private void publish(boolean failure){
         if(stopped||(mainFailed.get()&&(!failure||mainFailurePublished)))return;
         if(mainFailed.get())mainFailurePublished=true;
-        rememberPublicGroup();boolean hasWifi=selection()!=null,member=savedMember;
+        rememberPublicGroup();pruneRestored();boolean hasWifi=selection()!=null,member=savedMember;
         String stop=managementStopText();String shownMessage=stop.isEmpty()?message:stop;
         String text="DistribuTAK "+BuildConfig.VERSION_NAME+"\n"+selfCheck+"\nWi-Fi IPv4: "+(hasWifi?"利用可能":"なし／選べません")+"\n"+shownMessage;
         if(member){
@@ -1887,7 +1987,7 @@ final class LanController implements AutoCloseable {
         status.managementAdmin=group!=null&&group.isAdministrator()&&group.state.administrators().hasEntry(Crypto.ed25519Public(group.administratorSecret));
         status.backup=member&&administrator;
         status.restore=member&&!status.managementAdmin&&endpoint!=null&&dhtOn;
-        status.stageTwo=restoredKey!=null&&status.managementAdmin&&endpoint!=null&&dhtOn;
+        status.stageTwo=stageTwoReady()&&endpoint!=null&&dhtOn;
         main.accept(()->{if(!stopped)ui.render(status);});
     }
     @Override public synchronized void close(){

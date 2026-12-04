@@ -18,6 +18,9 @@ public class AdminBackupScreenTest {
             assertTrue(h.ui.last.backup);
             h.controller.showAdminBackup(h.controller.ticket(),512);h.drain();
             assertEquals(1,h.ui.backups);assertNotNull(h.ui.backupPixels);
+            // 状態の文は、画面に出したあとで変わる。
+            // The status text changes only after it is on screen.
+            h.drain();
             try(var backup=read(h.ui.backupPixels)){
                 assertArrayEquals(Crypto.ed25519Public(group.administratorSecret),backup.administratorKey());
                 assertArrayEquals(group.groupId,backup.groupId());
@@ -35,8 +38,9 @@ public class AdminBackupScreenTest {
     @Test public void staleScreenShowsNothing()throws Exception{
         try(var h=new LanControllerHarness()){
             h.create();var ticket=h.controller.ticket();h.ui.hideSensitive();
-            h.controller.showAdminBackup(ticket,512);h.drain();
+            h.controller.showAdminBackup(ticket,512);h.drain();h.drain();
             assertEquals(0,h.ui.backups);
+            assertFalse(h.ui.last.text.contains("表示しました"));
         }
     }
     @Test public void memberCannotShowBackup()throws Exception{
