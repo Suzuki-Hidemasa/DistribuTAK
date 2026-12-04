@@ -1,9 +1,10 @@
 ---
 id: DTAK-23
 title: プラグイン側に OFFER_WAIT の期限を設ける
-status: To Do
+status: Done
 assignee: []
 created_date: '2026-11-17 12:40'
+updated_date: '2026-12-04 11:16'
 labels:
   - enhancement
 dependencies: []
@@ -20,7 +21,19 @@ DTAK-9 第10回の調査で、プラグイン側に OFFER_WAIT の期限がな�
 
 ## Acceptance Criteria
 <!-- AC:BEGIN -->
-- [ ] #1 期限の長さと切れたときの扱いを docs/04 に書き、レビューで必修の指摘が残っていない
-- [ ] #2 期限が切れる試験と、期限内に応答が来る試験が通る
-- [ ] #3 核・プラグインの全試験が 0 失敗・0 スキップ、lint エラー 0、NewApi 0
+- [x] #1 期限の長さと切れたときの扱いを docs/04 に書き、レビューで必修の指摘が残っていない
+- [x] #2 期限が切れる試験と、期限内に応答が来る試験が通る
+- [x] #3 核・プラグインの全試験が 0 失敗・0 スキップ、lint エラー 0、NewApi 0
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-04 PR #37 で main に入った。利用者の決定: 期限は核の保留と同じ 600 秒で仮に固定、切れたら取り消して固定文、自動の再試行・再送・取消用の通信は足さない。実際には通信の鍵の作り直し（2 分）や切断（3 分）で既存の照合が先に取り消すのが通常で、そのときも OFFER_WAIT なら同じ固定文を出す（レビューの必修・推奨による）。プラグイン 805 件・失敗 0（1 回目は InitialManagementTest が負荷で 1 件落ち、再実行で通過）・lint エラー 0・NewApi 0。
+<!-- SECTION:NOTES:END -->
+
+## Final Summary
+
+<!-- SECTION:FINAL_SUMMARY:BEGIN -->
+OFFER_WAIT に期限（仮に 600 秒）と固定文を足した（PR #37）。期限の試験・照合で取り消す試験・全試験・CI で確かめた。
+<!-- SECTION:FINAL_SUMMARY:END -->
