@@ -1,9 +1,10 @@
 ---
 id: DTAK-11
 title: '第14段: 管理者の鍵の控えと戻し・メンバーを探す QR（PRC-21.22 の引き継ぎ）'
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-11-16 00:24'
+updated_date: '2026-12-04 11:17'
 labels:
   - stage-14
 dependencies:
@@ -30,3 +31,9 @@ ADR 0030 答え 167 の第14段。管理者の鍵の控えを QR コードで出
 - [ ] #5 S20 と Xperia 1 の間で、鍵の控えの QR を読んで戻すことと、メンバーを探す QR を読むことを確かめている
 - [ ] #6 logcat に CoT の中身・鍵・招待・TOTP・PSK が出ていない（鍵の控えの中身も出ていない）
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-04 利用者の決定: 戻し先はすでにメンバーの端末だけ。控え（admin-key）は秘密の鍵 32 バイト＋グループ ID、包まない、出せるのは一覧に BOUND で載る自分の鍵だけ。peer は番地・口・握手の鍵・身元の公開鍵・グループ ID で署名なし。新しい署名の接頭辞は足さない。戻し方は案 (b): 戻した鍵で一覧に 1 回だけ署名し、新しい管理者の鍵を戻し先の身元に BOUND で足し、戻した鍵は外す（今の核の checkChain が BOUND の鍵の持ち主の変更を断るため）。管理 DHT の保存の照合に狭い例外が要る。最初の PR（核の QR の形と docs）は PR #38 で main に入った（核 1,693 件・プラグイン 805 件・失敗 0、Fable 5.2 の一者のレビューで必修なし）。legal Q107 への追記は利用者の確認のあと（PRC-163）。
+<!-- SECTION:NOTES:END -->

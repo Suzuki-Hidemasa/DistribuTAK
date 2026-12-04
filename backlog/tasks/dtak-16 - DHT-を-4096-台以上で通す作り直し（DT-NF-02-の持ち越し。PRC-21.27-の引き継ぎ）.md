@@ -1,9 +1,10 @@
 ---
 id: DTAK-16
 title: DHT を 4096 台以上で通す作り直し（DT-NF-02 の持ち越し。PRC-21.27 の引き継ぎ）
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-11-16 00:24'
+updated_date: '2026-12-04 11:17'
 labels:
   - stage-12
 dependencies: []
@@ -27,3 +28,9 @@ ordinal: 16000
 - [ ] #3 変えた値と設計を ADR 0030 の答えに書き、上げて弱くなる守りと 1 台の通信量を測ったものと推定に分けて書いている
 - [ ] #4 DT-NF-02 の扱い（達したか・設計を変えたか）を ADR 0030 と docs/01-requirements.md に書いている
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-04 原因の調査（模擬。製品のコードは変えていない）: 期限内の取得は 1024 台 26h 99.7%・2048 台 26h 92.3%・4096 台 26h 69.4%。主因は台数（満杯の相手に黙られる。4096 台で握手の 63%）、時間で増える分は手放し→握手し直し→探りの予算（1 日 12 回）切れ。製品は 2 分ごとのセッションの作り直しで DhtDispatcher.sessionStarted が自分の始めた相手を started から外し手放せなくなるが、模擬はこれを写していない。枠 256 で 4096 台 26h 99.9%（11 件不足）。推す順: sessionStarted を直し模擬に作り直しを入れる → 枠 256（利用者の判断）→ 種 2 つ以上で測り直し。2〜8 時間は版 1 の写しで 86% まで下がる間がある。
+<!-- SECTION:NOTES:END -->

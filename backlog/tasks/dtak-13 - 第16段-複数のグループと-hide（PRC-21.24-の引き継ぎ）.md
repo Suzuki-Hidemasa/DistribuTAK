@@ -1,9 +1,10 @@
 ---
 id: DTAK-13
 title: '第16段: 複数のグループと hide（PRC-21.24 の引き継ぎ）'
-status: To Do
+status: In Progress
 assignee: []
 created_date: '2026-11-16 00:24'
+updated_date: '2026-12-04 11:17'
 labels:
   - stage-16
 dependencies:
@@ -25,9 +26,15 @@ ADR 0030 答え 167 の第16段。1 台の EUD が複数のグループに同時
 <!-- AC:BEGIN -->
 - [ ] #1 核とプラグインで、グループ A から受けた他人の物がグループ B へ送られないことを PC の試験で確かめている
 - [ ] #2 グループごとに鍵・保存・セッションが分かれ、片方を消去してももう片方が残ることを PC の試験で確かめている
-- [ ] #3 hide の印の物が DistribuTAK から送られないことを PC の試験で確かめている
-- [ ] #4 核・プラグインの試験と lint が通る（核 core/build.sh clean test、プラグイン cd plugin && ./build.sh assembleCivDebug testCivDebugUnitTest lintCivDebug -x takdevLint、plugin/lint-core.sh で NewApi 0 件、git diff --check）
-- [ ] #5 細目は作業者の案と二者の討論のレビューで決め、PRC-163:docs/decisions/0030-device-as-lan-router.md と docs/04-detailed-design.md に書いてある。レビューで必修の指摘が残っていない
-- [ ] #6 S20 と Xperia 1 で 2 つのグループを作り、グループごとに送る物を選べることを確かめている
-- [ ] #7 logcat に CoT の中身・鍵・招待・TOTP・PSK が出ていない
+- [ ] #3 核・プラグインの試験と lint が通る（核 core/build.sh clean test、プラグイン cd plugin && ./build.sh assembleCivDebug testCivDebugUnitTest lintCivDebug -x takdevLint、plugin/lint-core.sh で NewApi 0 件、git diff --check）
+- [ ] #4 細目は作業者の案と二者の討論のレビューで決め、PRC-163:docs/decisions/0030-device-as-lan-router.md と docs/04-detailed-design.md に書いてある。レビューで必修の指摘が残っていない
+- [ ] #5 S20 と Xperia 1 で 2 つのグループを作り、グループごとに送る物を選べることを確かめている
+- [ ] #6 logcat に CoT の中身・鍵・招待・TOTP・PSK が出ていない
+- [ ] #7 hide の印の物が、グループの外とほかのグループへ DistribuTAK から送られないこと（同じグループの中へは送る）を PC の試験で確かめている
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-04 利用者の決定: 同時に動かすグループは 2 つ、hide の物も同じグループの中へは送る（AC の hide の項目をこの意味に直した）、今の保存は 1 つ目のグループとしてそのまま使い版 6 の形式を変えない、位置の uid・コールサインは全グループで同じ（制約）、まず位置だけで作る（作った物は DTAK-15 のあと）、版の時刻の最大値はグループごと。最初の PR（保存の層と docs/04 §8.4）は PR #39 で main に入った（プラグイン 825 件・失敗 0・lint 0・NewApi 0、Fable 5.2 の一者のレビューで必修なし）。次は LanController をグループごとに分ける。要確認は docs/04 §9 の 35〜38。
+<!-- SECTION:NOTES:END -->
