@@ -675,9 +675,9 @@ final class LanController implements AutoCloseable {
     static final String STAGE_TWO_PEERS="切り替えを待つ接続中の相手: ";
     // 保存した相手の証明書の署名者が一覧から外れ、その相手を保存から捨てたときの文（04 §4.5・§8.1）。
     // Text shown when the signer of the saved peer's certificate left the list and that peer was dropped from the saved state (04 §4.5 and §8.1).
-    // 同じ身元の入り直しは「所属済みです」で断られるので、入り直しとは書かない（OnlineSignerRemovalTest）。
-    // A rejoin with the same identity is refused with "所属済みです", so it does not say rejoin (OnlineSignerRemovalTest).
-    static final String SIGNER_REMOVED_PEER="保存した相手の証明書は外した管理者の署名のため、相手の登録を消しました。同じ相手が新しい証明書でつながっていれば、自動で登録し直します。そうでなければ、その相手は同じ身元では戻れません";
+    // 同じ身元の入り直しは「所属済みです」で断られる。消去してから新しい招待で加入し直す道は通る（OnlineSignerRemovalTest）。
+    // A rejoin with the same identity is refused with "所属済みです". Joining again through a new invitation after erase works (OnlineSignerRemovalTest).
+    static final String SIGNER_REMOVED_PEER="保存した相手の証明書は外した管理者の署名のため、相手の登録を消しました。同じ相手が新しい証明書でつながっていれば、自動で登録し直します。そうでなければ、その相手は同じ身元では戻れません。相手の端末で消去してから、新しい招待で加入し直してください";
     private long restoredAt;
     // restoredAt を今の段階 2 の対象に合わせて測り始めたか。
     // Whether restoredAt has been started for the current stage-2 target.
@@ -703,7 +703,7 @@ final class LanController implements AutoCloseable {
                 ||preparation!=null||managementPending!=null)throw new Unavailable("今は段階 2 へ進めません");
         beginPreparation(ticket,0,false,List.of(target),false);
         stageTwo=true;Object token=confirmation;int online=preparation.preparation.incomplete();
-        String text="戻した鍵を管理者から外します。外したあと、自動で次の版も出します。\n"+STAGE_TWO_PEERS+online+" 件。ほかの相手は、あとで入り直しが要ります。";
+        String text="戻した鍵を管理者から外します。外したあと、自動で次の版も出します。\n"+STAGE_TWO_PEERS+online+" 件。ほかの相手は、あとで戻す手順が要ります（同じ身元で戻れないときは、消去してから新しい招待で加入し直します）。";
         main.accept(()->{if(confirmation==token&&accepts(ticket))ui.confirmManagement(token,"段階 2 へ進みますか",text);});
     });}
     // 段階 2 の N+2 を出し終えた。待ちの時間の印を戻し、N+3 は決まりに任せる（戻した鍵の覚えは、N+2 の保存の中で外した鍵へ移っている。04 §8.1）。
@@ -1439,7 +1439,10 @@ final class LanController implements AutoCloseable {
             Objects.requireNonNull(materials);
         }
         var materialState=LanGroup.restore(group.groupId,group.urlAdmin,group.state.snapshot(),clock);
-        var issuer=new JoinHandshake.Admin(value,materialState.administrators(),materialState.snapshot().anchorSignature(),clock,runtime.nanos);
+        // 起点の添えた署名は、保存した最初の版のものを使い回さず、今の一覧に今の管理者の鍵で添え直す（04 §4.4、答え 109）。
+        // Do not reuse the saved anchor signature of the first version; re-sign the current list with the current administrator key (04 §4.4, answer 109).
+        var anchor=materialState.administrators();
+        var issuer=new JoinHandshake.Admin(value,anchor,AdminRecords.signAnchor(anchor,group.administratorSecret),clock,runtime.nanos);
         byte[] handshake=group.handshakeSecret.clone(),admin=group.administratorSecret.clone(),psk=group.groupKey.clone();
         var chain=List.of(materialState.administrators());long version=group.keyVersion;
         try {
