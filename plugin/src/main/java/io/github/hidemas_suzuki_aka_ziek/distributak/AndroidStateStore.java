@@ -16,17 +16,33 @@ import io.github.hidemas_suzuki_aka_ziek.distributak.core.ExternalMarks;
 /** ATAKのUIDの内部領域だけを使う。操作はControllerの作業スレッドと核のjoinスレッドから呼ぶ。
  * 同時には呼ばず、Controllerが口のcloseでjoinの終了を待ってから確定・取消・消去する。 */
 final class AndroidStateStore implements LanRuntime.Storage {
-    private static final String ALIAS="io.github.hidemas_suzuki_aka_ziek.distributak.wrap.v1";
     private final AtomicFile state,settings,completed,joining,sync,external;
     private final File directory;
+    private final GroupSlot slot;
     private final StateEnvelope envelope;
     private final GroupStateStorage groups;
     int port;
     boolean erased;
-    AndroidStateStore(Context host)throws Exception {
-        directory=directory(host);
+    /**
+     * 1 つ目のグループの保存を開く。保存先と別名は複数のグループより前のまま。
+     * <p>
+     * Opens the first group's store. The directory and alias are the same as before multiple groups.
+     */
+    AndroidStateStore(Context host)throws Exception {this(host,GroupSlot.of(root(host),0));}
+    /**
+     * 枠の保存を開く。2 つ目以降は目録に書いた枠だけを開く（04 §8.4）。
+     * <p>
+     * Opens a slot's store. The second and later slots open only when written in the inventory (04 §8.4).
+     * @throws SecurityException 保存先と別名の組が違うとき・目録に無い枠のとき。When the directory and alias do not match, or the slot is not in the inventory.
+     */
+    AndroidStateStore(Context host,GroupSlot requested)throws Exception {
+        slot=GroupSlot.verify(root(host),requested.index,requested.directory,requested.alias);
+        // 1 つ目は目録を読まない（目録が壊れていても開ける）。
+        // The first slot does not read the inventory (it opens even when the inventory is broken).
+        inventory(host).admit(slot);
+        directory=directory(slot);
         ColdFileStore.clearDirectory(new File(directory,"sync-cache"));
-        StoreRecovery.resume(eraseTarget(directory,()->{},()->{}),initialTarget(directory));
+        GroupFiles.resume(slot,MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE);
         joining=new AtomicFile(new File(directory,"joining.bin"));delete(joining);
         state=new AtomicFile(new File(directory,"state.bin"));settings=new AtomicFile(new File(directory,"settings.bin"));
         completed=new AtomicFile(new File(directory,"erased.bin"));
@@ -64,9 +80,57 @@ final class AndroidStateStore implements LanRuntime.Storage {
         }else if(!usableState) {port=LanSupport.port(null,new SecureRandom());writeSettings(port,false);valid=true;}
         if(!valid&&!usableState)throw new SecurityException("設定がありません");
     }
-    private static File directory(Context host)throws IOException {
-        File directory=new File(host.getApplicationContext().getNoBackupFilesDir(),"distributak");
+    private static File root(Context host){return host.getApplicationContext().getNoBackupFilesDir();}
+    private static File directory(GroupSlot slot)throws IOException {
+        // リンクの保存先は開かない（ほかの枠を指しうる）。
+        // A linked storage directory is not opened (it may point at another slot).
+        File directory=slot.checked().directory;
         if(!directory.isDirectory()&&!directory.mkdirs())throw new IOException("保存先を開けません");return directory;
+    }
+    // AtomicFile の形の印と、AtomicFile の一時ファイルを消す口。
+    // Markers in AtomicFile form, and deletion of AtomicFile's temporary files.
+    private static final GroupFiles.Markers MARKERS=new GroupFiles.Markers(){
+        public boolean exists(File base){return AndroidStateStore.exists(new AtomicFile(base));}
+        public void mark(File base)throws Exception{marker(new AtomicFile(base));}
+        public void delete(File base)throws Exception{AndroidStateStore.delete(new AtomicFile(base));}
+    };
+    private static final StoreFiles.Delete ATOMIC_DELETE=file->new AtomicFile(file).delete();
+    /**
+     * どのグループの枠を持つかの目録。ファイルは no_backup の直下に置く。
+     * <p>
+     * The inventory of held group slots. The file sits directly under no_backup.
+     */
+    static GroupInventory inventory(Context host) {
+        AtomicFile file=new AtomicFile(new File(root(host),GroupInventory.FILE));
+        return new GroupInventory(root(host),new GroupInventory.Blob(){
+            public boolean exists(){return AndroidStateStore.exists(file);}
+            public byte[] read()throws Exception{return AndroidStateStore.read(file,64);}
+            public void write(byte[] bytes)throws Exception{StateEnvelope.writeAtomic(bytes.clone(),new Target(file));}
+        });
+    }
+    /**
+     * 起動のときに 2 つ目以降の枠を立ち直らせる。この回では LanController から呼ばない。
+     * 呼んでよいのは、起動のとき、2 つ目以降の保存を開く前に、作業スレッドでだけ（04 §8.4）。断っても 1 つ目の保存は開ける。
+     * <p>
+     * Recovers the second and later slots at start. This round does not call it from LanController.
+     * Call it only at start, before opening any second or later store, on the worker thread (04 §8.4). Even when it refuses, the first store opens.
+     */
+    static void recoverGroups(Context host)throws Exception {inventory(host).recover(MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE);}
+    /**
+     * 空いた枠を目録に書いてから、その保存を開く。開くのに失敗したら、枠を消して目録から外す。この回では LanController から呼ばない。
+     * <p>
+     * Writes a free slot to the inventory, then opens its store. If opening fails, the slot is deleted and dropped from the inventory. This round does not call it from LanController.
+     */
+    static AndroidStateStore addGroup(Context host)throws Exception {
+        return inventory(host).add(slot->new AndroidStateStore(host,slot),MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE);
+    }
+    /**
+     * 2 つ目以降の枠を、そのディレクトリと別名だけ消して外す。この回では LanController から呼ばない。
+     * <p>
+     * Removes a second or later slot, deleting only its directory and alias. This round does not call it from LanController.
+     */
+    static void removeGroup(Context host,int index,Runnable stop,Runnable wipe)throws Exception {
+        inventory(host).remove(index,MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE,stop,wipe);
     }
     private static void marker(AtomicFile file)throws IOException {
         FileOutputStream stream=file.startWrite();
@@ -76,43 +140,35 @@ final class AndroidStateStore implements LanRuntime.Storage {
     private static void delete(AtomicFile file)throws IOException {
         file.delete();StoreFiles.remove(file.getBaseFile());
     }
-    private static StoreRecovery.EraseTarget eraseTarget(File directory,Runnable stop,Runnable wipe) {
-        return recoveryTarget(directory,stop,wipe,false);
+    private static StoreRecovery.EraseTarget eraseTarget(GroupSlot slot,Runnable stop,Runnable wipe) {
+        return GroupFiles.target(slot,MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE,stop,wipe,false);
     }
-    private static StoreRecovery.EraseTarget initialTarget(File directory) {
-        return recoveryTarget(directory,()->{},()->{},true);
+    private static StoreRecovery.EraseTarget initialTarget(GroupSlot slot) {
+        return GroupFiles.target(slot,MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE,()->{},()->{},true);
     }
-    private static StoreRecovery.EraseTarget recoveryTarget(File directory,Runnable stop,Runnable wipe,boolean initial) {
-        AtomicFile pending=new AtomicFile(new File(directory,initial?"initial.pending":"erase.pending"));
-        return new StoreRecovery.EraseTarget(){
-            public boolean pending(){return exists(pending);}
-            public void markPending()throws Exception{marker(pending);}
-            public void stop(){stop.run();}
-            public void deleteKey()throws Exception{AndroidStateStore.deleteKey();}
-            public void deleteRecords()throws Exception{
-                StoreFiles.deleteRecords(directory,file->new AtomicFile(file).delete());
-            }
-            public void markComplete()throws Exception{if(!initial)marker(new AtomicFile(new File(directory,"erased.bin")));}
-            public void wipeMemory(){wipe.run();}
-            public void clearPending()throws Exception{delete(pending);}
-        };
-    }
+    /**
+     * 1 つ目のグループを今のとおり消去する（消去済みの印を残す）。消すのは 1 つ目のディレクトリと別名だけ。
+     * <p>
+     * Erases the first group as today (keeping the erased marker). Only the first directory and alias are removed.
+     */
     static AndroidStateStore erase(Context host,Runnable stop,Runnable wipe)throws Exception {
-        StoreRecovery.erase(eraseTarget(directory(host),stop,wipe));return new AndroidStateStore(host);
+        GroupSlot first=GroupSlot.of(root(host),0);
+        directory(first);
+        StoreRecovery.erase(eraseTarget(first,stop,wipe));return new AndroidStateStore(host,first);
     }
     private static boolean exists(AtomicFile file){return file.getBaseFile().exists()||new File(file.getBaseFile()+".bak").exists();}
     private SecretKey key(boolean create)throws Exception {
         KeyStore store=KeyStore.getInstance("AndroidKeyStore");store.load(null);
-        if(store.containsAlias(ALIAS))return (SecretKey)store.getKey(ALIAS,null);
+        if(store.containsAlias(slot.alias))return (SecretKey)store.getKey(slot.alias,null);
         if(!create || exists(state)||exists(sync)||new File(sync.getBaseFile()+".new").exists()||exists(external)||new File(external.getBaseFile()+".new").exists())throw new SecurityException("保存用の鍵がありません");
         KeyGenerator generator=KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,"AndroidKeyStore");
-        generator.init(new KeyGenParameterSpec.Builder(ALIAS,KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT)
+        generator.init(new KeyGenParameterSpec.Builder(slot.alias,KeyProperties.PURPOSE_ENCRYPT|KeyProperties.PURPOSE_DECRYPT)
                 .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                 .setRandomizedEncryptionRequired(true).setUserAuthenticationRequired(false).build());
         return generator.generateKey();
     }
-    private static void deleteKey()throws Exception {
-        KeyStore store=KeyStore.getInstance("AndroidKeyStore");store.load(null);store.deleteEntry(ALIAS);
+    private static void deleteKey(String alias)throws Exception {
+        KeyStore store=KeyStore.getInstance("AndroidKeyStore");store.load(null);store.deleteEntry(alias);
     }
     private static byte[] read(AtomicFile file,int maximum)throws IOException {
         try(var in=file.openRead();var out=new ByteArrayOutputStream()) {
@@ -145,7 +201,7 @@ final class AndroidStateStore implements LanRuntime.Storage {
     public boolean erased(){return erased;}
     public boolean erasing(){return exists(new AtomicFile(new File(directory,"erase.pending")))
             ||exists(new AtomicFile(new File(directory,"initial.pending")));}
-    private StoreRecovery.EraseTarget newStateTarget(){return erased?eraseTarget(directory,()->{},()->{}):initialTarget(directory);}
+    private StoreRecovery.EraseTarget newStateTarget(){return erased?eraseTarget(slot,()->{},()->{}):initialTarget(slot);}
     public void create(LanGroup group)throws Exception {
         if(!StoreRecovery.canCreate(exists(state)&&!erased,erasing()))throw new SecurityException("作成できません");
         try {
