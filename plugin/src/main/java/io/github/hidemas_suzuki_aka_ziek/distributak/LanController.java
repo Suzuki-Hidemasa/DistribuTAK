@@ -677,6 +677,9 @@ final class LanController implements AutoCloseable {
     // 段階 2 の待ちと確認で、件数の前に置く文。どちらも同じ数え方（戻した鍵が署名した証明書を持ち、認証済みで接続中の相手）にする。
     // Text placed before the count in the stage-2 wait and confirmation. Both count the same way (authenticated connected peers whose certificate the restored key signed).
     static final String STAGE_TWO_PEERS="切り替えを待つ接続中の相手: ";
+    // 保存した相手の証明書の署名者が一覧から外れ、その相手を保存から捨てたときの文（04 §4.5・§8.1）。
+    // Text shown when the signer of the saved peer's certificate left the list and that peer was dropped from the saved state (04 §4.5 and §8.1).
+    static final String SIGNER_REMOVED_PEER="保存した相手の証明書は外した管理者の署名のため、相手の登録を消しました。その相手は入り直しが要ります";
     private long restoredAt;
     private boolean stageTwo;
     // 段階 2 の N+2 を出し終え、次の版（N+3）を待つ間 true。成功の文に使う。
@@ -735,6 +738,9 @@ final class LanController implements AutoCloseable {
      * After a failure before the save, it retries after {@link #WINDOW_RETRY_NANOS}. After a failure after the save, it stops the network as other management operations do.
      */
     private void closeRemovalWindow(){
+        // 窓が開いていないなら、段階 2 を終えた印は残さない（あとのふつうの外しの N+3 で、戻した鍵の文を出さない）。
+        // When the window is not open, do not keep the stage-2-finished mark (so a later ordinary removal's N+3 does not show the restored-key text).
+        if(!removalWindowOpen())stageTwoFinished=false;
         if(endpoint==null||managedSessions==null||!managementActive()||preparation!=null||managementPending!=null||recoveringNetwork
                 ||committedNotApplied||storageStopped||!permits(CorePersistenceCoordinator.Operation.ADMINISTRATION)||!removalWindowOpen())return;
         long now=runtime.nanos.getAsLong();
@@ -1545,9 +1551,10 @@ final class LanController implements AutoCloseable {
     private void eraseInternal()throws Exception {
         reconnect.stop();
         generation.incrementAndGet();
+        // 消去が途中で失敗しても、戻した鍵の覚えは消す。
+        // Clear the restored-key memory even if erasing fails midway.
         try{store=runtime.stores.erase(this::stopNetwork,this::releaseGroup);}
-        finally{stopNetwork();releaseGroup();}
-        forgetRestored();
+        finally{forgetRestored();stopNetwork();releaseGroup();}
         if(wifi==null)wifi=runtime.network.open(()->enqueue(this::networkChanged));
         savedMember=false;savedAdmin=false;administrator=false;publicGroup="";certificateExpired=keyMissed=revokedPeerForgotten=false;storageWarning="";syncUidLimitReached=false;externalLimitReached=false;loadedExternal=null;
         ready=selfCheckPassed;storageStopped=false;invalidStopMarker=false;committedNotApplied=false;recoveryUnavailable=false;joining=false;tx=rx=reject=0;message="消去しました。グループを作るか、新しい招待を読んでください";
@@ -1644,6 +1651,9 @@ final class LanController implements AutoCloseable {
                     }
                 }finally{Crypto.wipe(id);Crypto.wipe(pending);}
             }
+            // 署名者が外れて保存の相手を捨てたら、その相手とのセッションは確立していない扱いにする（04 §4.5）。
+            // When the saved peer was dropped because its signer left, treat the session with it as not established (04 §4.5).
+            if(group.peerCertificate==null&&group.signerRemovedPeerForgotten&&peerInCore){established=false;peerInCore=false;log("LAN_SIGNER_REMOVED_PEER");}
             if(group.peerCertificate!=null&&group.state.revocations().hasEntry(Crypto.blake2s(group.peerCertificate.field(0)))){
                 endpoint.forgetPeer(Crypto.blake2s(group.peerCertificate.field(0)));group.forgetRevokedPeer();
                 try{saving(()->{store.save(group);return null;});}catch(Exception e){log("LAN_REVOKED_PEER_SAVE_FAILED");}
@@ -1971,6 +1981,7 @@ final class LanController implements AutoCloseable {
         if(unknown>0&&stop.isEmpty())text+="\n対応のない管理者: "+unknown+" 件";
         if(stop.isEmpty())text+=stageTwoText();
         if(revokedPeerForgotten)text+="\n相手は失効しました";
+        if(group!=null&&group.signerRemovedPeerForgotten)text+="\n"+SIGNER_REMOVED_PEER;
         if(keyMissed)text+="\n新しいグループの鍵があるようです。管理者の新しい招待を読んでください";
         if(!storageWarning.isEmpty())text+="\n"+storageWarning;
         if(store!=null&&store.largeState())text+="\n保存の大きさが512KiBを超えています";

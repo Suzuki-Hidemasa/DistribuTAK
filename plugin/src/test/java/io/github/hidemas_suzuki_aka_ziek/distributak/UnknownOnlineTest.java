@@ -78,11 +78,13 @@ public class UnknownOnlineTest {
     @Test public void endpointRefreshAndCommitUseOneLockOrder()throws Exception {
         var p=new Pair();Object token=p.ask();
         var sessions=(SessionManager)LanControllerHarness.field(p.a.controller,"managedSessions");
-        var refreshThread=new AtomicReference<Thread>();
+        // 保存は 2 回（外した一覧と N+3）あるので、どちらの保存の受け手のスレッドも残す。
+        // There are two saves (the removal list and N+3), so the receiver threads of both saves are kept.
+        var refreshThreads=new CopyOnWriteArrayList<Thread>();long version=group(p.a).state.administrators().version();
         p.a.disk.beforeCandidateSave=()->{
             var started=new CountDownLatch(1);var acquired=new CountDownLatch(1);
             var receiver=new Thread(()->{started.countDown();synchronized(sessions){acquired.countDown();sessions.refresh();}});
-            receiver.setDaemon(true);refreshThread.set(receiver);receiver.start();
+            receiver.setDaemon(true);refreshThreads.add(receiver);receiver.start();
             try{
                 assertTrue(started.await(2,TimeUnit.SECONDS));
                 if(!Thread.holdsLock(sessions))assertTrue(acquired.await(2,TimeUnit.SECONDS));
@@ -105,10 +107,11 @@ public class UnknownOnlineTest {
             }
         });
         p.a.controller.confirmUnknown(token);p.a.drain();
-        LanProofRenewalTest.until(()->p.a.disk.candidateSaves>0,p.a,p.m);
-        var receiver=refreshThread.get();assertNotNull(receiver);receiver.join(2000);assertFalse(receiver.isAlive());
-        // 外した一覧の保存と、決まりで続けて出す次の版（N+3。04 §8.1）の保存の 2 回。
-        // Two saves: the removal list and the next version (N+3, 04 §8.1) published by rule right after it.
-        assertEquals(2,p.a.disk.candidateSaves);p.close();
+        // 外した一覧の保存と、決まりで続けて出す次の版（N+3。04 §8.1）の保存の 2 回を待つ（1 回目のあと、N+3 は次の定期の処理に回りうる）。
+        // Wait for both saves: the removal list and the next version (N+3, 04 §8.1) published by rule after it (after the first, N+3 may move to the next periodic run).
+        LanProofRenewalTest.until(()->p.a.disk.candidateSaves>=2&&group(p.a).state.administrators().version()==version+2,p.a,p.m);
+        assertEquals(2,refreshThreads.size());
+        for(var receiver:refreshThreads){receiver.join(2000);assertFalse(receiver.isAlive());}
+        assertEquals(2,p.a.disk.candidateSaves);assertEquals(version+2,group(p.a).state.administrators().version());p.close();
     }
 }

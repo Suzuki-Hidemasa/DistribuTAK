@@ -165,7 +165,7 @@ final class GroupStateStorage {
         var oldAddress=group.peerAddress;byte[] pin=group.pendingHandshake;var pinAddress=group.pendingAddress;
         byte[] id=Crypto.blake2s(certificate.field(0)),renewal=group.removeRenewal(id);
         group.peerCertificate=certificate;group.peerAddress=address;group.pendingHandshake=null;group.pendingAddress=null;
-        try{save(group);group.retainPeerCertificatePermission();Crypto.wipe(pin);Crypto.wipe(renewal);return true;}
+        try{save(group);group.retainPeerCertificatePermission();group.signerRemovedPeerForgotten=false;Crypto.wipe(pin);Crypto.wipe(renewal);return true;}
         catch(Exception e){group.peerCertificate=previous;group.peerAddress=oldAddress;group.pendingHandshake=pin;group.pendingAddress=pinAddress;group.restoreRenewal(id,renewal);throw e;}
     }
     void observeSize(int size){large=size>512*1024;if(large)diagnostic("LAN_STATE_LARGE");}

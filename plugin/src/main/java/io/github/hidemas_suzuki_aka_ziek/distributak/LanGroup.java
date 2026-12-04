@@ -45,6 +45,9 @@ final class LanGroup implements AutoCloseable {
     private UdpEndpoint.CloseReason pendingRenewalFailure=UdpEndpoint.CloseReason.RUNNING;
     private boolean closed;
     boolean revokedPeerForgotten;
+    // 署名者が一覧から外れたため、保存した相手を捨てたとき true（04 §4.5）。相手を保存し直すと false。
+    // True when the saved peer was dropped because its signer left the list (04 §4.5). False again once a peer is saved.
+    boolean signerRemovedPeerForgotten;
     private LanGroup(){}
     boolean isAdministrator(){return administratorSecret!=null&&administratorSecret.length==32;}
     byte[] id(){return Crypto.blake2s(Crypto.ed25519Public(identitySecret));}
@@ -220,16 +223,26 @@ final class LanGroup implements AutoCloseable {
     }
     byte[] encode()throws IOException {return encode(null,0,null,null,keyVersion);}
     byte[] encodeSix(ManagementState candidate,long generation,byte[] digest,byte[] key,long version)throws IOException {
-        return encode(candidate,generation,digest,key,version);
+        return encodeSix(candidate,generation,digest,key,version,false);
     }
-    byte[] encodeMembership(ManagementState candidate,long generation,byte[] digest,byte[] secret)throws IOException {
-        return encode(candidate,generation,digest,null,keyVersion,secret);
+    /**
+     * 版 6 の符号。withoutPeer なら、保存した相手とその更新待ちを書かない（署名者が外れた相手を捨てる候補。04 §4.5）。メモリの相手は変えない。
+     * <p>
+     * Version-6 encoding. With withoutPeer, the saved peer and its pending renewal are not written (a candidate that drops a peer whose signer left, 04 §4.5). The in-memory peer is unchanged.
+     */
+    byte[] encodeSix(ManagementState candidate,long generation,byte[] digest,byte[] key,long version,boolean withoutPeer)throws IOException {
+        return encode(candidate,generation,digest,key,version,administratorSecret,withoutPeer);
+    }
+    byte[] encodeMembership(ManagementState candidate,long generation,byte[] digest,byte[] secret,boolean withoutPeer)throws IOException {
+        return encode(candidate,generation,digest,null,keyVersion,secret,withoutPeer);
     }
     private byte[] encode(ManagementState candidate,long generation,byte[] digest,byte[] key,long version)throws IOException {
-        return encode(candidate,generation,digest,key,version,administratorSecret);
+        return encode(candidate,generation,digest,key,version,administratorSecret,false);
     }
-    private byte[] encode(ManagementState candidate,long generation,byte[] digest,byte[] key,long version,byte[] secret)throws IOException {
+    private byte[] encode(ManagementState candidate,long generation,byte[] digest,byte[] key,long version,byte[] secret,boolean withoutPeer)throws IOException {
         validate(true,candidate!=null);
+        var peer=withoutPeer?null:peerCertificate;
+        String dropped=withoutPeer&&peerCertificate!=null?Hex.toHexString(Crypto.blake2s(peerCertificate.field(0))):null;
         try(var buffer=new WipingOutput();var out=new DataOutputStream(buffer)) {
             out.writeInt(candidate==null?5:6);out.writeInt(port);bytes(out,identitySecret);bytes(out,handshakeSecret);bytes(out,secret);
             bytes(out,key==null?groupKey:key);out.writeLong(version);bytes(out,groupId);bytes(out,urlAdmin);bytes(out,certificate.encode());
@@ -238,13 +251,13 @@ final class LanGroup implements AutoCloseable {
             for(byte[] record:records)bytes(out,record);
             bytes(out,snapshot.anchorSignature());bytes(out,snapshot.revocations());
             out.writeLong(snapshot.administratorVersion());out.writeLong(snapshot.revocationVersion());}
-            out.writeBoolean(peerCertificate!=null);
-            if(peerCertificate!=null){bytes(out,peerCertificate.encode());bytes(out,peerAddress.getAddress().getAddress());out.writeInt(peerAddress.getPort());}
+            out.writeBoolean(peer!=null);
+            if(peer!=null){bytes(out,peer.encode());bytes(out,peerAddress.getAddress().getAddress());out.writeInt(peerAddress.getPort());}
             out.writeBoolean(pendingHandshake!=null);
             if(pendingHandshake!=null){bytes(out,pendingHandshake);bytes(out,pendingAddress.getAddress().getAddress());out.writeInt(pendingAddress.getPort());}
             out.writeBoolean(syncInitialized);out.writeInt(renewalCount);out.writeLong(saveSeq);
-            out.writeInt(pendingRenewals.size());
-            for(var entry:pendingRenewals.entrySet()){bytes(out,Hex.decode(entry.getKey()));bytes(out,entry.getValue());}
+            out.writeInt(pendingRenewals.size()-(dropped!=null&&pendingRenewals.containsKey(dropped)?1:0));
+            for(var entry:pendingRenewals.entrySet())if(!entry.getKey().equals(dropped)){bytes(out,Hex.decode(entry.getKey()));bytes(out,entry.getValue());}
             out.writeLong(dhtLocalVersion);
             out.flush();if(buffer.size()>StateEnvelope.MAX_BYTES-64)throw new IOException("保存の上限を超えています");
             return buffer.toByteArray();
@@ -322,6 +335,16 @@ final class LanGroup implements AutoCloseable {
     void cleanPendingRenewals(){
         for(var entry:new ArrayList<>(pendingRenewals.entrySet()))try{verifyRenewal(Hex.decode(entry.getKey()),entry.getValue(),true);}
         catch(RuntimeException invalid){pendingRenewalFailure=UdpEndpoint.CloseReason.INTERNAL_FAILURE;Crypto.wipe(pendingRenewals.remove(entry.getKey()));}
+    }
+    /**
+     * 署名者が一覧から外れた保存の相手を、保存が確定したあとでメモリからも消す（更新待ちも消す。04 §4.5）。
+     * <p>
+     * After the save is committed, removes from memory the saved peer whose signer left the list, together with its pending renewal (04 §4.5).
+     */
+    void forgetSignerRemovedPeer(){
+        if(peerCertificate==null)return;
+        Crypto.wipe(removeRenewal(Crypto.blake2s(peerCertificate.field(0))));
+        peerCertificate=null;peerAddress=null;signerRemovedPeerForgotten=true;
     }
     boolean forgetRevokedPeer(){
         if(!revokedPeer())return false;
