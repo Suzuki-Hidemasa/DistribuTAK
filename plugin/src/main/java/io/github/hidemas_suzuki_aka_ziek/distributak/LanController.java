@@ -188,6 +188,9 @@ final class LanController implements AutoCloseable {
     // OFFER_WAIT の期限が切れたときの固定文（04 §4.5）。
     // Fixed text shown when the OFFER_WAIT deadline passes (04 §4.5).
     static final String OFFER_EXPIRED="相手の確認が届かないため、操作を取り消しました。管理者にするを押してやり直してください";
+    // 保存の前に付与を取り消したときの固定文（04 §4.5、DTAK-31）。
+    // Fixed text shown when the grant is cancelled before storage (04 §4.5, DTAK-31).
+    static final String GRANT_CANCELLED="管理者の権限を受け取れなかったため、操作を取り消しました";
     private static final String RETRY_STOPPED="続けて3回失敗したため、自動のつなぎ直しを止めました。原因を直してから接続するを押してください";
     interface Action {void run()throws Exception;}
     LanController(Ui ui,LanRuntime runtime) {
@@ -1329,7 +1332,9 @@ final class LanController implements AutoCloseable {
             // 一覧は管理DHTの保留に残り、次の再試行で一般メンバーとして受ける（DTAK-22）。
             // A pre-save failure (such as an expired pending possession proof) cancels the grant without stopping the holder.
             // The list stays pending in the management DHT and is received as an ordinary member on the next retry (DTAK-22).
-            clearAdministration();
+            // 取り消したことを本人の画面に固定文で知らせる。直接の受信と再試行の両方がここを通る（DTAK-31）。
+            // Tell the member about the cancellation with fixed text; both direct receipt and retry pass here (DTAK-31).
+            clearAdministration();message=GRANT_CANCELLED;
             throw new ManagedDhtStore.PersistenceDeferred();
         }finally{Crypto.wipe(activation[0]);}
     }

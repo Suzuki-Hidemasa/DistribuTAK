@@ -8,7 +8,7 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class GrantRetryInvestigationTest {
-    private void retry(boolean failure)throws Exception{
+    private void retry(boolean failure,boolean direct)throws Exception{
         try(var p=new UnknownOnlineTest.Pair()){
             AdministrationButtonsTest.prepare(p);p.m.controller.requestAdministration(p.m.controller.ticket());p.m.drain();
             p.m.controller.confirmManagement(p.m.ui.confirmation);p.m.drain();
@@ -31,7 +31,13 @@ public class GrantRetryInvestigationTest {
             var verifier=new ManagedVerifier(new AdminStateTrust(member.state),p.wall);
             assertEquals(ManagedVerdict.Status.ACCEPTED,verifier.judge(future,null).status());
             long before=member.saveSeq;byte[] old=p.m.disk.state.value.clone();p.m.disk.failSave=failure;
-            dht.step();
+            // 直接の受信では一覧を INVALID として受けず、再試行では保留に残す。
+            // Direct receipt rejects the list as INVALID; retry keeps it pending.
+            if(direct)assertEquals(DhtWire.StoreStatus.INVALID,store.accept(null,future,false));
+            else dht.step();
+            // 取り消したことを本人の画面の固定文で知らせる（DTAK-31）。
+            // Tell the member about the cancellation with the fixed text on the screen (DTAK-31).
+            assertEquals(LanController.GRANT_CANCELLED,LanControllerHarness.field(p.m.controller,"message"));
             // 期限切れの所持証明では付与に入らず、保存前に取り消す。保持役は止めない（DTAK-22）。
             // An expired possession proof never enters the grant; cancel before storage without stopping the holder (DTAK-22).
             assertEquals(0,p.m.disk.membershipAttempts);
@@ -49,13 +55,18 @@ public class GrantRetryInvestigationTest {
             assertFalse(member.isAdministrator());
             assertEquals(0,p.m.disk.membershipAttempts);
             assertFalse((boolean)LanControllerHarness.field(p.m.controller,"committedNotApplied"));
+            // 次の tick の表示に固定文が出る。
+            // The fixed text appears on the display at the next tick.
+            p.m.tick();assertTrue(p.m.ui.last.text.contains(LanController.GRANT_CANCELLED));
             try(var restored=p.m.disk.load(p.wall)){
                 assertFalse(restored.isAdministrator());assertEquals(grant.version(),restored.state.administrators().version());
             }
         }
     }
-    @Test public void expiredProofCancelsGrantWithoutStoppingHolderWhenStorageFails()throws Exception{retry(true);}
-    @Test public void expiredProofCancelsGrantWithoutStoppingHolderWhenStorageIsAvailable()throws Exception{retry(false);}
+    @Test public void expiredProofCancelsGrantWithoutStoppingHolderWhenStorageFails()throws Exception{retry(true,false);}
+    @Test public void expiredProofCancelsGrantWithoutStoppingHolderWhenStorageIsAvailable()throws Exception{retry(false,false);}
+    @Test public void expiredProofCancelsDirectGrantWithoutStoppingHolderWhenStorageFails()throws Exception{retry(true,true);}
+    @Test public void expiredProofCancelsDirectGrantWithoutStoppingHolderWhenStorageIsAvailable()throws Exception{retry(false,true);}
     /**
      * 管理者にするの確認を確定し、OFFER_WAIT に入った待ちを返す。
      * <p>
