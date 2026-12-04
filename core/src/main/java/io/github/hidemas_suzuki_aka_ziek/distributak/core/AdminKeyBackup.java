@@ -106,6 +106,20 @@ public final class AdminKeyBackup implements AutoCloseable {
         return secret.clone();
     }
     /**
+     * 秘密の鍵の写しを取り出し、同じ操作の中で控えを閉じる（04 §8.1）。並行に呼んでも、写しを受け取れるのは 1 回だけ。呼び手が使い終わったら消す。
+     * <p>
+     * Takes a copy of the secret key and closes the backup in the same operation (04 §8.1). Even with concurrent calls, only one call receives the copy. The caller wipes it when done.
+     *
+     * @return 秘密の鍵 32 バイト。The 32-byte secret key.
+     * @throws IllegalStateException 閉じたあと。After close.
+     */
+    public synchronized byte[] takeSecret() {
+        if(closed) throw new IllegalStateException("管理者の鍵の控えは閉じています");
+        byte[] copy=secret.clone();
+        close();
+        return copy;
+    }
+    /**
      * 管理者の公開鍵（秘密の鍵から作ったもの）。
      * <p>
      * The administrator public key (derived from the secret key).

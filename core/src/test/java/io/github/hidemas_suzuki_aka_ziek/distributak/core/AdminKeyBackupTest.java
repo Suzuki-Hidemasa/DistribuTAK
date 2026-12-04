@@ -71,6 +71,37 @@ class AdminKeyBackupTest {
         assertThrows(IllegalStateException.class,backup::administratorSecret);
         assertArrayEquals(group,backup.groupId());
     }
+    @Test void takeSecretReturnsTheSecretOnceAndClosesTheBackup() {
+        var backup=AdminKeyBackup.decode(GOLDEN);
+        byte[] taken=backup.takeSecret();
+        assertSameSecret(secret,taken);
+        // 取り出したら閉じる。もう一度取り出すことも、写しを作ることもできない。
+        // Taking closes the backup. Neither a second take nor a copy is possible.
+        assertThrows(IllegalStateException.class,backup::takeSecret);
+        assertThrows(IllegalStateException.class,backup::administratorSecret);
+        assertArrayEquals(group,backup.groupId());
+        Crypto.wipe(taken);
+    }
+    @Test void concurrentTakesYieldOnlyOneSecret() throws Exception {
+        for(int round=0;round<20;round++) {
+            var backup=AdminKeyBackup.decode(GOLDEN);
+            var start=new java.util.concurrent.CountDownLatch(1);
+            var taken=new java.util.concurrent.atomic.AtomicInteger();
+            var refused=new java.util.concurrent.atomic.AtomicInteger();
+            var threads=new java.util.ArrayList<Thread>();
+            for(int i=0;i<4;i++) {
+                var thread=new Thread(()->{
+                    try{start.await();Crypto.wipe(backup.takeSecret());taken.incrementAndGet();}
+                    catch(IllegalStateException closed){refused.incrementAndGet();}
+                    catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
+                });
+                threads.add(thread);thread.start();
+            }
+            start.countDown();
+            for(var thread:threads){thread.join();}
+            assertEquals(1,taken.get());assertEquals(3,refused.get());
+        }
+    }
     @Test void checksumMismatchIsRejected() {
         assertThrows(SecurityException.class,()->AdminKeyBackup.decode(InvitationUrlGoldenTest.flipChecksum(GOLDEN)));
     }

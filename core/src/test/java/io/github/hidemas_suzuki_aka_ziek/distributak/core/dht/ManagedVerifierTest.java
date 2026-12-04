@@ -283,8 +283,8 @@ class ManagedVerifierTest {
         expect(INVALID,judge(latestAdmins(list(1,NOW-2000,1,1,2),1,0),null));
     }
 
-    // ---- 控えから戻した鍵の引き継ぎ（案 (b)。04 §4.5・§8.1） ----
-    // ---- handover of a key restored from a backup (option (b), 04 §4.5, §8.1) ----
+    // ---- 控えから戻した鍵で新しい鍵を足すこと（案 A の段階 1。04 §4.5・§8.1） ----
+    // ---- adding a new key with a key restored from a backup (stage 1 of option A, 04 §4.5, §8.1) ----
     final byte[] identityX=secret(70);
     final byte[] identityY=secret(71);
     byte[] memberOf(byte[] identity){return Crypto.blake2s(Crypto.ed25519Public(identity));}
@@ -299,73 +299,116 @@ class ManagedVerifierTest {
     }
     AdminBinding kept(int n){return state.administrators().binding(pub(n));}
     /**
-     * 管理者 1 の鍵（戻した鍵）が署名する版 1。
+     * 管理者 signer の鍵（戻した鍵）が署名する版 1。
      * <p>
-     * Version 1 signed by administrator 1's key (the restored key).
+     * Version 1 signed by administrator signer's key (the restored key).
      */
-    AdminRecords.Record handover(AdminBinding... bindings){return AdminRecords.administrators(GROUP,1,NOW,java.util.List.of(bindings),secret(1));}
+    AdminRecords.Record addition(int signer,long signedAt,AdminBinding... bindings){return AdminRecords.administrators(GROUP,1,signedAt,java.util.List.of(bindings),secret(signer));}
+    AdminRecords.Record addition(AdminBinding... bindings){return addition(1,NOW,bindings);}
     byte[] identityOf(int n){return Crypto.blake2s(Crypto.concat(new byte[]{73,68},secret(n)));}
 
-    @Test void restoredKeyHandoverIsStoredFromTheNewMember() {
-        var inner=handover(kept(2),boundTo(3,identityX));
+    @Test void restoredKeyAdditionIsStoredFromTheNewMember() {
+        var inner=addition(kept(1),kept(2),boundTo(3,identityX));
         assertTrue(state.continuesChain(inner));
         expect(ACCEPTED,verifier.judgeStore(latestAdmins(inner,1,0),null,memberOf(identityX)));
         expect(ACCEPTED,verifier.judgeStore(history(inner,1,0),null,memberOf(identityX)));
         // STORE でない道は今までどおり。
         // The non-STORE path is unchanged.
         expect(ACCEPTED,judge(latestAdmins(inner,1,0),null));
-        // 戻した鍵の元の持ち主からの STORE も、今までの自己削除の決まりで受ける。
-        // A STORE from the original owner of the restored key is also accepted under the existing self-removal rule.
+        // 戻した鍵の元の持ち主からの STORE は、今までの決まりで受ける。
+        // A STORE from the original owner of the restored key is accepted under the existing rule.
         expect(ACCEPTED,verifier.judgeStore(latestAdmins(inner,1,0),null,memberOf(identityOf(1))));
         assertEquals(0,state.administrators().version());
     }
-    @Test void handoverRequiresTheAddedKeyToBeBoundToTheSender() {
-        var inner=handover(kept(2),boundTo(3,identityX));
+    @Test void additionRequiresTheAddedKeyToBeBoundToTheSender() {
+        var inner=addition(kept(1),kept(2),boundTo(3,identityX));
         expect(INVALID,verifier.judgeStore(latestAdmins(inner,1,0),null,memberOf(identityY)));
         expect(INVALID,verifier.judgeStore(latestAdmins(inner,1,0),null,memberOf(identityOf(2))));
     }
-    @Test void handoverAddsExactlyOneKeyAndRemovesOnlyTheRestoredKey() {
+    @Test void additionOfAnUnknownKeyIsRefused() {
+        var inner=addition(kept(1),kept(2),AdminBinding.unknown(pub(3)));
+        expect(INVALID,verifier.judgeStore(latestAdmins(inner,1,0),null,memberOf(identityX)));
+    }
+    @Test void additionAddsExactlyOneKeyAndKeepsEveryOtherBinding() {
         byte[] x=memberOf(identityX);
         // 2 つの鍵を BOUND で足す。
         // Two keys are added as BOUND.
-        expect(INVALID,verifier.judgeStore(latestAdmins(handover(kept(2),boundTo(3,identityX),boundTo(4,identityY)),1,0),null,x));
-        // 同じ数のまま 2 つを外して 2 つを足す（どちらの送り手でも断る）。
-        // Two keys are removed and two are added, keeping the same size (refused for either sender).
-        var swapped=latestAdmins(handover(boundTo(3,identityX),boundTo(4,identityY)),1,0);
-        expect(INVALID,verifier.judgeStore(swapped,null,x));
-        expect(INVALID,verifier.judgeStore(swapped,null,memberOf(identityY)));
-        // 2 つの鍵を外す。
-        // Two keys are removed.
-        expect(INVALID,verifier.judgeStore(latestAdmins(handover(boundTo(3,identityX)),1,0),null,x));
-        // 戻した鍵を外さない。
-        // The restored key is not removed.
-        expect(INVALID,verifier.judgeStore(latestAdmins(handover(kept(1),kept(2),boundTo(3,identityX)),1,0),null,x));
+        expect(INVALID,verifier.judgeStore(latestAdmins(addition(kept(1),kept(2),boundTo(3,identityX),boundTo(4,identityY)),1,0),null,x));
+        // 何も足さない。
+        // Nothing is added.
+        expect(INVALID,verifier.judgeStore(latestAdmins(addition(kept(1),kept(2)),1,0),null,x));
+        // 戻した鍵を外す（案 (b) の形）。自己削除になり、送り手が署名者の BOUND 先でないので断る。
+        // The restored key is removed (the shape of option (b)). It becomes a self-removal and is refused because the sender is not the signer's BOUND member.
+        expect(INVALID,verifier.judgeStore(latestAdmins(addition(kept(2),boundTo(3,identityX)),1,0),null,x));
+        // ほかの管理者を外す。
+        // Another administrator is removed.
+        expect(INVALID,verifier.judgeStore(latestAdmins(addition(kept(1),boundTo(3,identityX)),1,0),null,x));
         // ほかの管理者の対応を書き換える（別の所持証明に差し替える）。
         // Another administrator's binding is rewritten (replaced by a different possession proof).
         var proof=AdminControl.keyProof(GROUP,new byte[]{1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0},0,identityOf(2),secret(2));
         var rewritten=AdminBinding.bound(pub(2),proof.memberId(),proof.encode());
-        expect(INVALID,verifier.judgeStore(latestAdmins(handover(rewritten,boundTo(3,identityX)),1,0),null,x));
+        expect(INVALID,verifier.judgeStore(latestAdmins(addition(kept(1),rewritten,boundTo(3,identityX)),1,0),null,x));
     }
-    @Test void handoverOfAnUnknownKeyIsRefused() {
+    @Test void additionNeedsTheSameInnerAndOuterSigner() {
+        byte[] x=memberOf(identityX);
+        // 内側を 2、外側を 1 が署名する。
+        // Administrator 2 signs the inner layer and administrator 1 the outer.
+        expect(INVALID,verifier.judgeStore(latestAdmins(addition(2,NOW,kept(1),kept(2),boundTo(3,identityX)),1,0),null,x));
+        // 内側を 1、外側を 2 が署名する。
+        // Administrator 1 signs the inner layer and administrator 2 the outer.
+        expect(INVALID,verifier.judgeStore(latestAdmins(addition(kept(1),kept(2),boundTo(3,identityX)),2,0),null,x));
+    }
+    @Test void additionByAnUnknownSignerIsRefused() {
         var first=AdminRecords.list(AdminRecords.Kind.ADMINS,GROUP,0,NOW-2000,java.util.List.of(pub(1),pub(2)),secret(1));
         state=new AdminState(GROUP,pub(1),clock,new InMemoryAdminRecordStore());
         state.bootstrap(first,AdminRecords.signAnchor(first,secret(1)));
         verifier=new ManagedVerifier(new AdminStateTrust(state),clock);
-        expect(INVALID,verifier.judgeStore(latestAdmins(handover(kept(2),boundTo(3,identityX)),1,0),null,memberOf(identityX)));
+        var inner=addition(AdminBinding.unknown(pub(1)),AdminBinding.unknown(pub(2)),boundTo(3,identityX));
+        expect(INVALID,verifier.judgeStore(latestAdmins(inner,1,0),null,memberOf(identityX)));
     }
-    @Test void afterTheHandoverTheResendIsDuplicateAndTheRestoredKeyCannotSignAgain() {
-        var inner=handover(kept(2),boundTo(3,identityX));
+    @Test void afterTheAdditionTheResendIsDuplicateAndStageTwoUsesTheNormalRule() {
+        var inner=addition(kept(1),kept(2),boundTo(3,identityX));
         var held=latestAdmins(inner,1,0);
         assertTrue(state.acceptAdministrators(inner,v->fail()));
         expect(DUPLICATE,verifier.judgeStore(held,held,memberOf(identityX)));
-        // 古い控えでもう一度戻そうとしても、戻した鍵はもう一覧に無い。
-        // A second restore from an old backup fails because the restored key is no longer in the list.
-        var again=AdminRecords.administrators(GROUP,2,NOW,java.util.List.of(kept(2),kept(3),boundTo(4,identityY)),secret(1));
-        expect(INVALID,verifier.judgeStore(latestAdmins(again,1,1),null,memberOf(identityY)));
-        // 新しい鍵は、自分の身元から普通に次の版を出せる。
-        // The new key can publish the next version normally from its own identity.
-        var next=AdminRecords.administrators(GROUP,2,NOW,java.util.List.of(kept(2),kept(3)),secret(3));
-        expect(ACCEPTED,verifier.judgeStore(latestAdmins(next,3,1),null,memberOf(identityX)));
+        // 種類 5 は種類 2 を受け入れたあとに届いても通る。
+        // Kind 5 also passes when it arrives after kind 2 was accepted.
+        expect(ACCEPTED,verifier.judgeStore(history(inner,1,0),null,memberOf(identityX)));
+        // 段階 2: 新しい鍵が自分の身元から、戻した鍵を外す次の版を出す。
+        // Stage 2: the new key publishes, from its own identity, the next version that removes the restored key.
+        var stageTwo=AdminRecords.administrators(GROUP,2,NOW,java.util.List.of(kept(2),kept(3)),secret(3));
+        expect(ACCEPTED,verifier.judgeStore(latestAdmins(stageTwo,3,1),null,memberOf(identityX)));
+        assertTrue(state.acceptAdministrators(stageTwo,v->fail()));
+        // 段階 2 のあとは、戻した鍵は足すことも署名することもできない。
+        // After stage 2 the restored key can neither add a key nor sign.
+        var late=AdminRecords.administrators(GROUP,3,NOW,java.util.List.of(kept(2),kept(3),boundTo(4,identityY)),secret(1));
+        expect(INVALID,verifier.judgeStore(latestAdmins(late,1,2),null,memberOf(identityY)));
+    }
+    /**
+     * 同じ N から戻した鍵で作った別の N+1（戻した鍵の秘密を持つ別の者の置き換え）は、段階 2 までは、順位で勝てば受ける（04 §8.1 に書いた残りの危険）。
+     * <p>
+     * Another N+1 made from the same N with the restored key (a replacement by someone else holding the restored secret) is accepted until stage 2 if it wins on rank (the remaining risk written in 04 §8.1).
+     */
+    @Test void aCompetingAdditionFromTheSameVersionWinsOnlyByRankUntilStageTwo() {
+        assertTrue(state.acceptAdministrators(addition(kept(1),kept(2),boundTo(3,identityX)),v->fail()));
+        var later=addition(1,NOW+1,kept(1),kept(2),boundTo(4,identityY));
+        var earlier=addition(1,NOW-1,kept(1),kept(2),boundTo(4,identityY));
+        expect(ACCEPTED,verifier.judgeStore(latestAdmins(later,1,0),null,memberOf(identityY)));
+        expect(OLD,verifier.judgeStore(latestAdmins(earlier,1,0),null,memberOf(identityY)));
+        // 送り手が足した鍵の BOUND 先でなければ、順位にかかわらず断る。
+        // If the sender is not the added key's BOUND member, it is refused regardless of rank.
+        expect(INVALID,verifier.judgeStore(latestAdmins(later,1,0),null,memberOf(identityX)));
+    }
+    /**
+     * 戻し先は、戻した鍵が署名した失効の一覧（種類 3）を STORE できない（例外は種類 2・5 の「足すだけ」の形に限る）。
+     * <p>
+     * The restoring device cannot STORE a revocation list (kind 3) signed by the restored key (the exception is limited to the "add only" shape of kinds 2 and 5).
+     */
+    @Test void theRestoringDeviceCannotStoreRevocationsSignedByTheRestoredKey() {
+        assertTrue(state.acceptAdministrators(addition(kept(1),kept(2),boundTo(3,identityX)),v->fail()));
+        var revocations=latestRevocations(revocationList(1,NOW,1,2),1,1);
+        expect(INVALID,verifier.judgeStore(revocations,null,memberOf(identityX)));
+        expect(ACCEPTED,verifier.judgeStore(revocations,null,memberOf(identityOf(1))));
     }
 
     // ---- 対応しない種類 / unsupported kinds ----

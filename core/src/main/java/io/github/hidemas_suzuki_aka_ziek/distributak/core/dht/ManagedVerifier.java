@@ -105,14 +105,10 @@ public final class ManagedVerifier {
         // 例外は名指した前版と内外の署名を検証してから使う。再送でも期限を変えない。
         // Use exceptions only after checking the named predecessor and both signatures. Retries never change expiry.
         boolean namedMatches=named!=null&&Crypto.equal(Crypto.blake2s(named.signedBytes()),candidate.adminDigest());
-        // 控えから戻した鍵の引き継ぎ（04 §4.5・§8.1）。STORE の身元の照合だけを、この狭い形に限って緩める。
-        // Handover of a key restored from a backup (04 §4.5, §8.1). Only the STORE identity check is relaxed, and only for this narrow shape.
-        boolean handover=false;
         if(selfRemoval){
             if(!namedMatches||candidate.adminVersion()!=inner.version()-1||!named.hasEntry(inner.signer())
                     ||!Crypto.equal(inner.signer(),candidate.signer())||!inner.hasValidSignature())return ManagedVerdict.INVALID;
-            handover=store&&restoredKeyHandover(named,inner,candidate.signer(),memberId);
-            if(store&&!handover&&!boundTo(named,candidate.signer(),memberId))return ManagedVerdict.INVALID;
+            if(store&&!boundTo(named,candidate.signer(),memberId))return ManagedVerdict.INVALID;
             if(held!=null&&Arrays.equals(inner.encode(),held.inner().encode())&&!Arrays.equals(candidate.encode(),held.encode()))return ManagedVerdict.INVALID;
             if(!currentSigner){
                 return inner.version()==latest.version()&&Arrays.equals(inner.encode(),latest.encode())&&held!=null
@@ -134,7 +130,10 @@ public final class ManagedVerifier {
         // Outer authority: the named version is trusted, its digest matches, and the signer is a current administrator.
         if(named==null)return ManagedVerdict.INVALID;
         if(!namedMatches)return ManagedVerdict.INVALID;
-        if(store&&!handover&&!boundTo(currentSigner?latest:named,candidate.signer(),memberId))return ManagedVerdict.INVALID;
+        // 控えから戻した鍵で新しい鍵を足すだけの版（04 §4.5・§8.1）に限り、署名者の BOUND の対応とセッションの身元の照合を省く。ほかの検査はそのまま行う。
+        // Only for a version that just adds a new key with a key restored from a backup (04 §4.5, §8.1), skip matching the signer's BOUND binding against the session identity. All other checks still run.
+        if(store&&!boundTo(currentSigner?latest:named,candidate.signer(),memberId)
+                &&!(listKind&&!selfRemoval&&restoredKeyAddition(candidate,inner,named,memberId)))return ManagedVerdict.INVALID;
         if(listKind){
             var verdict=judgeList(candidate,inner,latest);
             if(verdict!=null)return verdict;
@@ -164,31 +163,37 @@ public final class ManagedVerifier {
     }
 
     /**
-     * STORE の身元の照合の、ただ 1 つの例外（04 §4.5・§8.1。2026-12-04 の利用者の決定の案 (b)）。次のすべてを満たすときだけ真。
-     * (1) 署名者（戻した鍵）が名指した版 N に BOUND で載り、その身元が送り手と違う。
-     * (2) N+1 から外れた鍵は署名者だけで、N+1 に新しく載った鍵はちょうど 1 つ。
-     * (3) 新しい鍵は BOUND で、その身元が送り手の認証済みの身元と同じ。
-     * (4) ほかの鍵の対応は N と同じバイト列。
-     * 自己削除の決まり（内外の署名者が同じ・N を名指す・鎖）は、呼ぶ前に確かめてあること。
+     * STORE の身元の照合の、ただ 1 つの例外（04 §4.5・§8.1。2026-12-04 の利用者の決定の案 A の段階 1）。次のすべてを満たすときだけ真。
+     * (1) 外側が一覧の版のちょうど 1 つ前の信頼済みの版 N を名指し、digest が一致する。
+     * (2) 内側と外側の署名者が同じ鍵 A で、A が N に BOUND で載り、その身元が送り手と違う。
+     * (3) N+1 は N のすべての鍵の対応（A を含む）を同じバイト列のまま持ち、新しく載った鍵はちょうど 1 つ。
+     * (4) 新しい鍵は BOUND で、その身元が送り手の認証済みの身元と同じ。
+     * 鎖・順位・外側の署名者が今の管理者であることは、呼び手がほかの検査で確かめる。
      * <p>
-     * The single exception to the STORE identity check (04 §4.5, §8.1, option (b) of the user's decision of 2026-12-04). True only when all of the following hold.
-     * (1) The signer (the restored key) is BOUND in the named version N, and its identity differs from the sender.
-     * (2) The only key removed in N+1 is the signer, and exactly one key is new in N+1.
-     * (3) The new key is BOUND, and its identity equals the sender's authenticated identity.
-     * (4) Every other key's binding has the same bytes as in N.
-     * The self-removal rules (same inner and outer signer, naming N, the chain) must be checked before the call.
+     * The single exception to the STORE identity check (04 §4.5, §8.1, stage 1 of option A of the user's decision of 2026-12-04). True only when all of the following hold.
+     * (1) The outer layer names the trusted version N directly before the list's version, and the digest matches.
+     * (2) The inner and outer signers are the same key A, A is BOUND in N, and its identity differs from the sender.
+     * (3) N+1 keeps every key's binding of N (including A) as the same bytes, and exactly one key is new.
+     * (4) The new key is BOUND, and its identity equals the sender's authenticated identity.
+     * The chain, the rank and whether the outer signer is a current administrator are checked by the caller's other checks.
      */
-    private static boolean restoredKeyHandover(AdminRecords.Record named,AdminRecords.Record inner,byte[] signer,byte[] memberId) {
+    private static boolean restoredKeyAddition(ManagedDhtRecord candidate,AdminRecords.Record inner,AdminRecords.Record named,byte[] memberId) {
+        if(named==null||candidate.adminVersion()!=inner.version()-1||named.version()!=candidate.adminVersion()
+                ||!Crypto.equal(Crypto.blake2s(named.signedBytes()),candidate.adminDigest()))return false;
+        byte[] signer=candidate.signer();
+        if(!Crypto.equal(inner.signer(),signer))return false;
         var restored=named.binding(signer);
         if(restored==null||restored.state()!=AdminBinding.State.BOUND||Crypto.equal(restored.memberId(),memberId))return false;
-        if(inner.hasEntry(signer)||inner.bindings().size()!=named.bindings().size())return false;
+        if(inner.bindings().size()!=named.bindings().size()+1)return false;
+        for(var before:named.bindings()){
+            var after=inner.binding(before.administratorKey());
+            if(after==null||!Arrays.equals(before.encode(),after.encode()))return false;
+        }
         AdminBinding added=null;
         for(var binding:inner.bindings()){
-            var before=named.binding(binding.administratorKey());
-            if(before==null){
-                if(added!=null)return false;
-                added=binding;
-            }else if(!Arrays.equals(before.encode(),binding.encode()))return false;
+            if(named.binding(binding.administratorKey())!=null)continue;
+            if(added!=null)return false;
+            added=binding;
         }
         return added!=null&&added.state()==AdminBinding.State.BOUND&&Crypto.equal(added.memberId(),memberId);
     }

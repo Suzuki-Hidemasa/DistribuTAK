@@ -243,6 +243,31 @@ class ManagedKeyVerifierTest {
         expect(ACCEPTED,outer(a,1),null);expect(ACCEPTED,wrap(a,certificate,NOW,1),null);
     }
 
+    /**
+     * 控えから戻した鍵（管理者 1）で新しい鍵を足した版 1 のあとも、戻し先は、戻した鍵が署名した告知（種類 6）・包み（種類 4）を STORE できない（04 §4.5）。
+     * <p>
+     * Even after version 1, where the key restored from a backup (administrator 1) added a new key, the restoring device cannot STORE an announcement (kind 6) or a wrap (kind 4) signed by the restored key (04 §4.5).
+     */
+    @Test void theRestoringDeviceCannotStoreKeyRecordsSignedByTheRestoredKey() {
+        var proof=AdminControl.keyProof(GROUP,new byte[16],0,secret(9),secret(3));
+        byte[] restoring=proof.memberId();
+        var current=state.administrators();
+        var next=AdminRecords.administrators(GROUP,1,NOW-100,
+                List.of(current.binding(pub(1)),current.binding(pub(2)),AdminBinding.bound(pub(3),restoring,proof.encode())),secret(1));
+        assertTrue(state.acceptAdministrators(next,v->fail()));
+        byte[] digestOne=Crypto.blake2s(next.signedBytes());
+        var rev=revocations.get(0);
+        var a=KeyAnnouncement.issue(GROUP,secret(1),3,NOW,rev.version(),Crypto.blake2s(rev.signedBytes()),digest(8),1,digestOne);
+        announcements.add(a);
+        var announcement=ManagedDhtRecord.issue(GROUP,secret(1),a,1,1,digestOne,NOW);
+        var w=AdminRecords.wrapped(GROUP,3,NOW,member,certificate.field(1),digest(3),new byte[48],secret(1),Crypto.blake2s(a.signedBytes()));
+        var wrap=ManagedDhtRecord.issue(DhtKeys.WRAPPED_KEY,GROUP,secret(1),w,1,1,digestOne,NOW,certificate.encode());
+        byte[] owner=state.administrators().binding(pub(1)).memberId();
+        for(var record:List.of(announcement,wrap)) {
+            assertEquals(INVALID,verifier.judgeStore(record,null,restoring).status());
+            assertEquals(ACCEPTED,verifier.judgeStore(record,null,owner).status());
+        }
+    }
     @Test void wrongStoreIdentityDoesNotSuppressTheSignersStoreAfterTheVersionArrives() {
         var next=AdminProofFixtures.list(GROUP,1,NOW-100,List.of(pub(1),pub(2)),secret(1),secret(1),secret(2));
         var a=announce(3,NOW);
