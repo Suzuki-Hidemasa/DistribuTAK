@@ -426,7 +426,17 @@ final class LanController implements AutoCloseable {
         try{socket=selected.open(store.port());}catch(Exception e){stopNetwork();throw new Unavailable("待ち受けを開けません。ポートを確かめてください");}
         SessionManager sessions=null;
         try {
+            // 相手の枠が期限切れでなければ、核の表に入る（LanGroup.sessions と同じ式。04 §4.4。あとで切れても表に残る）。
+            // 核には問い合わせない（問い合わせは核の期限の検査を走らせ、管理を閉じることがあるため）。
+            // 表に入れる判定より前に決めるので、間で枠が切れても、作り直しが 1 回余分に起きるだけで済む。
+            // When the peer's slot is not expired, it enters the core table (the same expression as LanGroup.sessions;
+            // 04 §4.4; it stays there even after it expires). The core is not asked (asking runs the core's expiry check,
+            // which may close management). This is decided before the table decision, so if the slot expires in between,
+            // the only cost is one extra recreation.
+            boolean slotInCore=group.peerCertificate!=null
+                    &&group.state.localCertificateReason(group.peerCertificate,group.peerCertificate.field(1))!=UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_EXPIRED;
             sessions=group.sessions(clock,runtime.nanos);
+            peerInCore=slotInCore;
             managementClock=new MonotonicClock(runtime.nanos);
             managementUnion=new RevocationUnion(group.groupId,new AdminStateTrust(group.state));
             persistence=new CorePersistenceCoordinator(group.state,sessions,managementUnion,
@@ -543,6 +553,14 @@ final class LanController implements AutoCloseable {
         if(certificateExpired){message=EXPIRED;releaseGroup();return;}
         if(group==null){message="先にグループに入ってください";return;}
         if(endpoint==null&&group.isAdministrator()&&group.localCertificateReason()==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_EXPIRED){openExpiredAdministrator();return;}
+        // 口が閉じている間に自分の証明書が切れたメンバーは、核が自分の証明書を断るので口を開けない。
+        // 口が期限切れで閉じたとき（closed）と同じに、期限切れの文を出して入り直しを待つ（04 §4.4。DTAK-26 より前からの不具合）。
+        // A member whose own certificate expired while the endpoint was closed cannot open it, because the core refuses
+        // its own certificate. As when the endpoint closes on expiry (closed), show the expiry text and wait for a rejoin
+        // (04 §4.4; a defect that predates DTAK-26).
+        if(endpoint==null&&!group.isAdministrator()&&group.localCertificateReason()==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_EXPIRED){
+            reconnect.stop();certificateExpired=true;message=EXPIRED;releaseGroup();return;
+        }
         reconnect.enable(runtime.nanos.getAsLong());
         if(endpoint==null)try{openMember();}catch(RenewalSaveFailure e){reconnect.stop();releaseGroup();message=RENEW_FAILED;return;}
         if(group.peerCertificate==null){message=group.pendingHandshake==null?"相手の加入を待っています":"管理者からの接続を待っています";return;}
@@ -559,6 +577,18 @@ final class LanController implements AutoCloseable {
         if(endpoint==null)openMember();
         if(invitation!=null){
             // 登録を取り替える前にjoinの作業も止め、古いproviderの秘密を消す。
+            openMember();
+        }else if(peerInCore&&group.peerCertificate!=null
+                &&group.state.localCertificateReason(group.peerCertificate,group.peerCertificate.field(1))==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_EXPIRED){
+            // 作り直すと進行中の管理の操作（OFFER_WAIT など）が文なしで消えるので、先に今までどおりの文で断る。
+            // Recreating would silently drop a management operation in progress (such as OFFER_WAIT), so refuse first with the usual texts.
+            if(preparation!=null)throw new Unavailable("確認中の操作を終えてください");
+            if(managementPending!=null)throw new Unavailable("今は操作できません");
+            // 相手の枠が切れても、核の表には無効の印で残り、入り直しのあとに管理者から始める 1 通目を核が断る。
+            // 口を作り直して、期限切れの相手を表から外す（04 §4.4。ほかのセッションも一度切れる）。
+            // Even after the peer's slot expires, the core table keeps it marked invalid, and the core refuses the
+            // administrator-started first message after the rejoin. Recreate the endpoint to drop the expired peer from
+            // the table (04 §4.4; other sessions also drop once).
             openMember();
         }
         if(preparation!=null)throw new Unavailable("確認中の操作を終えてください");
@@ -1116,11 +1146,15 @@ final class LanController implements AutoCloseable {
                     group.state.verifyCertificate(joined.certificate(),joined.handshakeKey());
                     if(expected!=null){
                         // 入り直しの返事だけでは、相手の保存した証明書を進めない。
+                        // Do not advance the peer's saved certificate on the rejoin reply alone.
+                        // 案 (1)（04 §4.4）: その場で発行した証明書の鍵と求めの送り元へ、管理者から握手を始める予定を組む。
+                        // Option (1) (04 §4.4): plan an administrator-started handshake to the key of the certificate just issued and to the request's source.
+                        planRejoinStart(RejoinStart.issued(expected,joined.identityKey(),joined.handshakeKey(),joined.address(),runtime.nanos.getAsLong()));
                         message="相手の加入を認めました。接続するを押してください";
                         log("LAN_MEMBER_ISSUED");main.accept(()->{if(!stopped)ui.hideSensitive();});publish();return;
                     }
                     savePeer(joined.certificate(),joined.address());
-                    endpoint.rememberPeer(group.peerCertificate);endpoint.setPeerAddress(Crypto.blake2s(group.peerCertificate.field(0)),group.peerAddress);
+                    endpoint.rememberPeer(group.peerCertificate);peerInCore=true;endpoint.setPeerAddress(Crypto.blake2s(group.peerCertificate.field(0)),group.peerAddress);
                     message="相手の加入を認めました。接続するを押してください";log("LAN_MEMBER_ISSUED");
                     main.accept(()->{if(!stopped)ui.hideSensitive();});publish();
                 }catch(Exception e){fail("相手の記録を保存できません。通信を停止しました");}
@@ -1346,7 +1380,7 @@ final class LanController implements AutoCloseable {
                 try {
                     var first=endpoint.authenticatedFirstCertificate(id);
                     boolean maySave=pending==null||first!=null&&java.util.Arrays.equals(first.encode(),peer.certificate().encode());
-                    if(maySave&&(group.peerCertificate==null||peer.certificate().issuedAt()>group.peerCertificate.issuedAt()))savePeer(peer.certificate(),peer.address());
+                    if(maySave&&(group.peerCertificate==null||peer.certificate().issuedAt()>group.peerCertificate.issuedAt())){savePeer(peer.certificate(),peer.address());peerInCore=true;} // 核が知る相手なので表にいる / The core knows it, so it is in the table
                     else if(pending!=null&&pending[0]==10&&AdminRecords.decode(pending).format()==1&&first!=null
                             &&java.util.Arrays.equals(first.encode(),group.peerCertificate.encode())) {
                         byte[] previous=group.removeRenewal(id);
@@ -1361,13 +1395,14 @@ final class LanController implements AutoCloseable {
                 message="相手は失効しました";
             }
             keyMissed|=endpoint.sawNewerKeyVersion();if(preparation==null||!preparation.begun())renewPeer();showMemberFirst();
+            pollRejoinStart();
             if(group.peerCertificate!=null) {
                 boolean current=endpoint.isEstablished(Crypto.blake2s(group.peerCertificate.field(0)));
                 if(current&&!established){
                     long epoch=generation.get();main.accept(()->{if(!stopped&&epoch==generation.get())runtime.cot.reconnected();});
                     message="セッションが確立しました";log("LAN_ESTABLISHED elapsedMs="+(connectBegan==0?0:runtime.millis()-connectBegan));
                 }
-                if(current){reconnect.established();keyMissed=false;}
+                if(current){reconnect.established();keyMissed=false;peerInCore=true;}
                 else if(established)reconnect.retry(runtime.nanos.getAsLong());
                 if(!current&&reconnect.due(runtime.nanos.getAsLong()))startPeer();
                 established=current;
@@ -1554,6 +1589,50 @@ final class LanController implements AutoCloseable {
         }
         memberFirst.entrySet().removeIf(entry->{if(retained.contains(entry.getKey()))return false;Crypto.wipe(entry.getValue().session);return true;});
     }
+    /**
+     * 入り直しのあとに管理者から始める握手の予定（メモリだけ）。
+     * <p>
+     * The plan for the administrator-started handshake after a rejoin (memory only).
+     */
+    private RejoinStart rejoinStart;
+    /**
+     * 今の口の核の表に、保存した相手（{@code group.peerCertificate}）が入っているかもしれないか。
+     * 枠が有効なまま口を開けたとき・加入で覚えたとき・セッションができたときに true にし、口を閉じると false にする。
+     * <p>
+     * Whether the current endpoint's core table may hold the saved peer ({@code group.peerCertificate}).
+     * Set to true when the endpoint opens with a valid slot, when the peer is remembered on joining, or when a session
+     * is established; set to false when the endpoint closes.
+     */
+    private boolean peerInCore;
+    /**
+     * 入り直しの返事のあとの、管理者から始める握手の予定を置き換える（04 §4.4、DTAK-26 の案 (1)）。
+     * <p>
+     * Replaces the plan for the administrator-started handshake after a rejoin reply (04 §4.4, DTAK-26 option (1)).
+     *
+     * @param next 新しい予定。作らなかったときは null。The new plan, or null when none was made.
+     */
+    private void planRejoinStart(RejoinStart next){
+        if(rejoinStart!=null)rejoinStart.close();
+        rejoinStart=next;
+    }
+    /**
+     * 予定どおりに 1 通目を送り直す。セッションができたとき、90 秒たったとき、核が断ったときにやめる。
+     * 番地・鍵・例外の文は記録しない。
+     * <p>
+     * Resends the first message as planned. Stops when a session exists, after 90 seconds, or when the core refuses.
+     * Addresses, keys and exception texts are not logged.
+     */
+    private void pollRejoinStart(){
+        RejoinStart plan=rejoinStart;
+        if(plan==null||endpoint==null)return;
+        UdpEndpoint current=endpoint;byte[] peer=plan.peer();
+        try{
+            boolean first=!plan.sent();
+            boolean keep=!current.isEstablished(peer)&&plan.poll(runtime.nanos.getAsLong(),(id,key,address)->current.startDiscoveredIfPermitted(id,key,address));
+            if(first&&plan.sent())log("LAN_REJOIN_ADMIN_START");
+            if(!keep)planRejoinStart(null);
+        }finally{Crypto.wipe(peer);}
+    }
     private void startPeer(){
         if(group==null||endpoint==null||group.peerCertificate==null||!permits(CorePersistenceCoordinator.Operation.RECONNECT))return;
         byte[] peer=Crypto.blake2s(group.peerCertificate.field(0));
@@ -1602,6 +1681,9 @@ final class LanController implements AutoCloseable {
         if(roster!=null){roster.close();roster=null;}managedSessions=null;recoveringNetwork=false;
         persistence=null;managementUnion=null;managementClock=null;joining=false;proofRequests.close();
         for(var entry:memberFirst.values())Crypto.wipe(entry.session);memberFirst.clear();
+        // 入り直しのあとの管理者の始動の予定もメモリから消す。
+        // Also wipe the plan for the administrator start after a rejoin from memory.
+        planRejoinStart(null);peerInCore=false;
         for(byte[] session:deliverySessions.values())Crypto.wipe(session);deliverySessions.clear();
         // callbackは同じworkerへキューを置くだけなので、ここからcloseを待てる。
         generation.incrementAndGet();
