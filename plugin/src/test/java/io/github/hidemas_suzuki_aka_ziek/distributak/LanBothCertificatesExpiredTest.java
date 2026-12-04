@@ -147,6 +147,9 @@ public class LanBothCertificatesExpiredTest {
                 admin.offset.addAndGet(SessionManager.RETRY_NANOS);member.offset.addAndGet(SessionManager.RETRY_NANOS);
                 LanControllerHarness.until(()->adminEndpoint.isEstablished(memberId)&&memberEndpoint.isEstablished(adminId),admin,member);
                 assertTrue(admin.logs.contains("LAN_REJOIN_ADMIN_START"));
+                // 管理者から始めた握手で確立した（メンバーは管理者の枠が切れているので始めない）。
+                // It was established by the administrator-started handshake (the member does not start because its slot for the administrator has expired).
+                administratorStarted(admin,member,adminId,memberId);
             }else{
                 boolean established=false;
                 for(int round=0;round<ROUNDS&&!established;round++){
@@ -199,6 +202,9 @@ public class LanBothCertificatesExpiredTest {
             // The next resend restores communication.
             admin.offset.addAndGet(SessionManager.RETRY_NANOS);member.offset.addAndGet(SessionManager.RETRY_NANOS);
             LanControllerHarness.until(()->admin.endpoint().isEstablished(memberId)&&member.endpoint().isEstablished(adminId),admin,member);
+            // 管理者から始めた握手で確立した（メンバーは管理者の枠が切れているので始めない）。
+            // It was established by the administrator-started handshake (the member does not start because its slot for the administrator has expired).
+            administratorStarted(admin,member,adminId,memberId);
             bothSavedNewCertificates(disks,admin,member);
         }
     }
@@ -299,11 +305,108 @@ public class LanBothCertificatesExpiredTest {
                 admin.offset.addAndGet(SessionManager.RETRY_NANOS);member.offset.addAndGet(SessionManager.RETRY_NANOS);
                 LanControllerHarness.until(()->admin.endpoint().isEstablished(memberId)&&member.endpoint().isEstablished(adminId),admin,member);
                 assertTrue(admin.logs.contains("LAN_REJOIN_ADMIN_START"));
+                // 管理者から始めた握手で確立した（メンバーは管理者の枠が切れているので始めない）。
+                // It was established by the administrator-started handshake (the member does not start because its slot for the administrator has expired).
+                administratorStarted(admin,member,adminId,memberId);
                 bothSavedNewCertificates(disks,admin,member);
             }
         }
     }
     static java.util.Map<?,?> peers(SessionManager sessions)throws Exception{return (java.util.Map<?,?>)LanControllerHarness.field(sessions,"peers");}
+    /**
+     * 相手との今のセッションを、この端末が始めた（握手の最初の 1 通目を送った）か。
+     * <p>
+     * Whether this device started (sent the first handshake message of) the current session with the peer.
+     *
+     * @param node 調べる端末。The device to inspect.
+     * @param peer 相手の番号。The peer's node ID.
+     * @return この端末が始めたら true。True when this device started it.
+     */
+    static boolean initiated(LanControllerHarness node,byte[] peer)throws Exception {
+        var sessions=LanAdministratorCertificateTest.sessions(node);
+        synchronized(sessions){
+            for(Object value:peers(sessions).values()){
+                var certificate=(AdminRecords.Record)LanControllerHarness.field(value,"certificate");
+                Object active=LanControllerHarness.field(value,"active");
+                if(active!=null&&certificate!=null&&Crypto.equal(Crypto.blake2s(certificate.field(0)),peer))
+                    return (boolean)LanControllerHarness.field(active,"initiator");
+            }
+        }
+        throw new AssertionError("no active session");
+    }
+    /**
+     * 確立したセッションを管理者が始めたこと（管理者から始める握手で戻ったこと）を確かめる。
+     * <p>
+     * Checks that the administrator started the established session (it came back through the administrator-started handshake).
+     */
+    static void administratorStarted(LanControllerHarness admin,LanControllerHarness member,byte[] adminId,byte[] memberId)throws Exception {
+        assertTrue("管理者が始めた / the administrator started",initiated(admin,memberId));
+        assertFalse("メンバーは受けた / the member responded",initiated(member,adminId));
+    }
+
+    /**
+     * 口が閉じている間に自分の証明書が切れたメンバーが「接続する」を押すと、期限切れの文が出て、招待を読んで入り直せる。
+     * 核は期限切れの自分の証明書で口を開けない（SessionManager の作成で断る）ので、以前は「処理できません」で止まっていた
+     * （DTAK-26 より前からの不具合。DTAK-26 の再レビューで見つかった）。
+     * <p>
+     * A member whose own certificate expired while its endpoint was closed presses Connect, sees the expiry text, and
+     * can read an invitation to rejoin. The core does not open an endpoint with an expired own certificate (creating the
+     * SessionManager refuses it), so the controller used to stop with "cannot process" (a defect that predates DTAK-26,
+     * found in the DTAK-26 re-review).
+     */
+    @Test public void memberExpiredWhileStoppedSeesExpiryAndCanRejoin()throws Exception {
+        var disks=LanBehaviourFixTest.validPair();long expires;
+        try(var m=disks[1].load(LanControllerHarness.CLOCK)){expires=m.certificate.expiresAt();}
+        var time=new LanAdministratorCertificateTest.Time();
+        try(var member=new LanControllerHarness(disks[1],CotPort.NONE,time)){
+            assertNotNull(member.endpoint());
+            // 「通信を停止」で口を閉じ、閉じている間に自分の証明書を切らす。
+            // Close the endpoint with "stop communication" and let the own certificate expire while it is closed.
+            member.controller.disconnect();member.drain();assertNull(member.endpoint());
+            time.millis=expires;
+            member.controller.connect();member.drain();
+            LanControllerHarness.until(()->member.ui.last.rejoin,member);
+            assertTrue(member.ui.last.text.contains("証明書の期限が切れました"));
+            assertFalse(member.ui.last.text.contains("処理できません"));
+            // 管理者の招待を読んで入り直せる（管理者が持つメンバーの枠も同じ時に切れている）。
+            // It can rejoin by reading the administrator's invitation (the administrator's slot for the member expired at the same time).
+            try(var admin=new LanControllerHarness(disks[0],CotPort.NONE,time)){
+                member.beginJoin(admin);
+                LanControllerHarness.until(()->!member.ui.last.busy&&member.ui.last.running,admin,member);
+                try(var saved=disks[1].load(time)){assertTrue(saved.certificate.expiresAt()>expires);}
+            }
+        }
+    }
+
+    /**
+     * 口を作り直す必要がある招待でも、進行中の管理の操作があれば、口を作り直さずに「今は操作できません」で断る。
+     * 作り直すと、進行中の操作（OFFER_WAIT など）が文なしで取り消されるため（DTAK-26 の再レビュー）。
+     * <p>
+     * Even for an invitation that needs the endpoint recreated, a management operation in progress makes it refuse with
+     * "cannot operate now" without recreating the endpoint, because recreating would cancel the operation in progress
+     * (such as OFFER_WAIT) without any text (DTAK-26 re-review).
+     */
+    @Test public void pendingManagementRefusesRecreatingEndpoint()throws Exception {
+        var disks=bothExpiredPair();
+        var time=new LanAdministratorCertificateTest.Time();
+        try(var admin=new LanControllerHarness(disks[0],CotPort.NONE,time)){
+            var endpoint=admin.endpoint();
+            time.millis=NOW;
+            var type=Class.forName(LanController.class.getName()+"$ManagementPending");
+            var constructor=type.getDeclaredConstructor(LanController.Ticket.class,long.class,LanGroup.class);constructor.setAccessible(true);
+            Object pending=constructor.newInstance(admin.controller.ticket(),0L,group(admin));
+            var field=LanController.class.getDeclaredField("managementPending");field.setAccessible(true);field.set(admin.controller,pending);
+            admin.controller.showInvitation(admin.controller.ticket());admin.drain();
+            assertTrue(admin.ui.last.text.contains("今は操作できません"));
+            assertSame(endpoint,admin.endpoint());
+            assertSame(pending,LanControllerHarness.field(admin.controller,"managementPending"));
+            // 操作が終われば、口を作り直して招待を出す。
+            // Once the operation ends, the endpoint is recreated and the invitation is shown.
+            field.set(admin.controller,null);
+            admin.invitation();
+            assertNotSame(endpoint,admin.endpoint());
+        }
+    }
 
     /**
      * 核が断る（{@link SecurityException}）と予定が止まることの結合の試験。招待を出したときは枠が有効だった（口を作り直さない）が、

@@ -426,10 +426,17 @@ final class LanController implements AutoCloseable {
         try{socket=selected.open(store.port());}catch(Exception e){stopNetwork();throw new Unavailable("待ち受けを開けません。ポートを確かめてください");}
         SessionManager sessions=null;
         try {
+            // 相手の枠が期限切れでなければ、核の表に入る（LanGroup.sessions と同じ式。04 §4.4。あとで切れても表に残る）。
+            // 核には問い合わせない（問い合わせは核の期限の検査を走らせ、管理を閉じることがあるため）。
+            // 表に入れる判定より前に決めるので、間で枠が切れても、作り直しが 1 回余分に起きるだけで済む。
+            // When the peer's slot is not expired, it enters the core table (the same expression as LanGroup.sessions;
+            // 04 §4.4; it stays there even after it expires). The core is not asked (asking runs the core's expiry check,
+            // which may close management). This is decided before the table decision, so if the slot expires in between,
+            // the only cost is one extra recreation.
+            boolean slotInCore=group.peerCertificate!=null
+                    &&group.state.localCertificateReason(group.peerCertificate,group.peerCertificate.field(1))!=UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_EXPIRED;
             sessions=group.sessions(clock,runtime.nanos);
-            // 相手の枠が有効なら、核の表に入った（04 §4.4。あとで切れても表に残る）。
-            // When the peer's slot is valid, it entered the core table (04 §4.4; it stays there even after it expires).
-            peerInCore=group.peerCertificate!=null&&sessions.peerCertificate(Crypto.blake2s(group.peerCertificate.field(0)))!=null;
+            peerInCore=slotInCore;
             managementClock=new MonotonicClock(runtime.nanos);
             managementUnion=new RevocationUnion(group.groupId,new AdminStateTrust(group.state));
             persistence=new CorePersistenceCoordinator(group.state,sessions,managementUnion,
@@ -546,6 +553,14 @@ final class LanController implements AutoCloseable {
         if(certificateExpired){message=EXPIRED;releaseGroup();return;}
         if(group==null){message="先にグループに入ってください";return;}
         if(endpoint==null&&group.isAdministrator()&&group.localCertificateReason()==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_EXPIRED){openExpiredAdministrator();return;}
+        // 口が閉じている間に自分の証明書が切れたメンバーは、核が自分の証明書を断るので口を開けない。
+        // 口が期限切れで閉じたとき（closed）と同じに、期限切れの文を出して入り直しを待つ（04 §4.4。DTAK-26 より前からの不具合）。
+        // A member whose own certificate expired while the endpoint was closed cannot open it, because the core refuses
+        // its own certificate. As when the endpoint closes on expiry (closed), show the expiry text and wait for a rejoin
+        // (04 §4.4; a defect that predates DTAK-26).
+        if(endpoint==null&&!group.isAdministrator()&&group.localCertificateReason()==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_EXPIRED){
+            reconnect.stop();certificateExpired=true;message=EXPIRED;releaseGroup();return;
+        }
         reconnect.enable(runtime.nanos.getAsLong());
         if(endpoint==null)try{openMember();}catch(RenewalSaveFailure e){reconnect.stop();releaseGroup();message=RENEW_FAILED;return;}
         if(group.peerCertificate==null){message=group.pendingHandshake==null?"相手の加入を待っています":"管理者からの接続を待っています";return;}
@@ -565,6 +580,10 @@ final class LanController implements AutoCloseable {
             openMember();
         }else if(peerInCore&&group.peerCertificate!=null
                 &&group.state.localCertificateReason(group.peerCertificate,group.peerCertificate.field(1))==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_EXPIRED){
+            // 作り直すと進行中の管理の操作（OFFER_WAIT など）が文なしで消えるので、先に今までどおりの文で断る。
+            // Recreating would silently drop a management operation in progress (such as OFFER_WAIT), so refuse first with the usual texts.
+            if(preparation!=null)throw new Unavailable("確認中の操作を終えてください");
+            if(managementPending!=null)throw new Unavailable("今は操作できません");
             // 相手の枠が切れても、核の表には無効の印で残り、入り直しのあとに管理者から始める 1 通目を核が断る。
             // 口を作り直して、期限切れの相手を表から外す（04 §4.4。ほかのセッションも一度切れる）。
             // Even after the peer's slot expires, the core table keeps it marked invalid, and the core refuses the
@@ -1361,7 +1380,7 @@ final class LanController implements AutoCloseable {
                 try {
                     var first=endpoint.authenticatedFirstCertificate(id);
                     boolean maySave=pending==null||first!=null&&java.util.Arrays.equals(first.encode(),peer.certificate().encode());
-                    if(maySave&&(group.peerCertificate==null||peer.certificate().issuedAt()>group.peerCertificate.issuedAt()))savePeer(peer.certificate(),peer.address());
+                    if(maySave&&(group.peerCertificate==null||peer.certificate().issuedAt()>group.peerCertificate.issuedAt())){savePeer(peer.certificate(),peer.address());peerInCore=true;} // 核が知る相手なので表にいる / The core knows it, so it is in the table
                     else if(pending!=null&&pending[0]==10&&AdminRecords.decode(pending).format()==1&&first!=null
                             &&java.util.Arrays.equals(first.encode(),group.peerCertificate.encode())) {
                         byte[] previous=group.removeRenewal(id);
