@@ -1439,7 +1439,10 @@ final class LanController implements AutoCloseable {
             Objects.requireNonNull(materials);
         }
         var materialState=LanGroup.restore(group.groupId,group.urlAdmin,group.state.snapshot(),clock);
-        var issuer=new JoinHandshake.Admin(value,materialState.administrators(),materialState.snapshot().anchorSignature(),clock,runtime.nanos);
+        // 起点の添えた署名は、保存した最初の版のものを使い回さず、今の一覧に今の管理者の鍵で添え直す（04 §4.4、答え 109）。
+        // Do not reuse the saved anchor signature of the first version; re-sign the current list with the current administrator key (04 §4.4, answer 109).
+        var anchor=materialState.administrators();
+        var issuer=new JoinHandshake.Admin(value,anchor,AdminRecords.signAnchor(anchor,group.administratorSecret),clock,runtime.nanos);
         byte[] handshake=group.handshakeSecret.clone(),admin=group.administratorSecret.clone(),psk=group.groupKey.clone();
         var chain=List.of(materialState.administrators());long version=group.keyVersion;
         try {
