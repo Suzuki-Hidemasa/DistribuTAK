@@ -99,4 +99,18 @@ final class InvitationQr {
         if(text==null||text.length()>AdminKeyBackup.MAX_URL_LENGTH)throw new IllegalArgumentException("管理者の鍵の控えの長さが違います");
         return AdminKeyBackup.decode(text);
     }
+    /**
+     * メンバーを探す QR（{@code distributak://peer#...}）だけを読む（04 §5.2）。招待・控えなどほかの種類は断る。断る文に中身を入れない。
+     * 読んだ値は手がかりにだけ使い、相手は握手と証明書で確かめる。
+     * <p>
+     * Reads only a peer discovery QR code ({@code distributak://peer#...}, 04 §5.2). Other kinds such as invitations and backups are rejected. Rejection messages contain no content.
+     * The values read are used only as hints; the peer is checked by the handshake and its certificate.
+     *
+     * @param text 読んだ文字列。The string that was read.
+     * @return 読んだ値。The values read.
+     */
+    static PeerContact parsePeer(String text) {
+        if(text==null||text.length()>PeerContact.MAX_URL_LENGTH)throw new IllegalArgumentException("メンバーの QR コードの長さが違います");
+        return PeerContact.decode(text);
+    }
 }

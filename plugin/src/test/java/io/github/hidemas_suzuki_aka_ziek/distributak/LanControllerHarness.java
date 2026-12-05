@@ -46,7 +46,11 @@ final class LanControllerHarness implements AutoCloseable {
         // Pixels of the administrator key backup QR code (04 §8.1).
         byte[] backupPixels;int backups;
         public void adminBackupQr(byte[] image){backups++;sensitive=true;Crypto.wipe(backupPixels);backupPixels=image.clone();Crypto.wipe(image);}
-        public void hideSensitive(){hides++;epoch++;sensitive=false;Crypto.wipe(pixels);pixels=null;Crypto.wipe(backupPixels);backupPixels=null;if(failHide)throw new IllegalStateException("private cleanup detail");}
+        // メンバーを探す QR の画素（04 §5.2）。
+        // Pixels of the peer discovery QR code (04 §5.2).
+        byte[] peerPixels;int peers;
+        public void peerQr(byte[] image){peers++;Crypto.wipe(peerPixels);peerPixels=image.clone();Crypto.wipe(image);}
+        public void hideSensitive(){hides++;epoch++;sensitive=false;Crypto.wipe(pixels);pixels=null;Crypto.wipe(backupPixels);backupPixels=null;Crypto.wipe(peerPixels);peerPixels=null;if(failHide)throw new IllegalStateException("private cleanup detail");}
         public long screenEpoch(){return epoch;}
         public boolean foreground(){return front;}
         void hide(){front=false;hideSensitive();}
@@ -196,6 +200,11 @@ final class LanControllerHarness implements AutoCloseable {
     }
     final class Link implements LanRuntime.Link {
         final String id;final Inet4Address address;int opens,failOpens;Runnable beforeOpen=()->{},afterIoClose=()->{};UdpEndpoint.DatagramIo lastIo;final AtomicInteger received=new AtomicInteger();
+        // 送った宛先（メンバーを探す QR の「何も送らない」を、送った側で数えるため）。
+        // The targets sent to (to count "sends nothing" for the peer discovery QR code on the sending side).
+        final List<InetSocketAddress> sentTo=new CopyOnWriteArrayList<>();
+        // その宛先へ送った数。 / How many times it sent to the target.
+        long sends(InetSocketAddress target){return sentTo.stream().filter(target::equals).count();}
         Link(String id,Inet4Address address){this.id=id;this.address=address;}
         public Inet4Address address(){return address;}
         int prefix=24;
@@ -206,7 +215,7 @@ final class LanControllerHarness implements AutoCloseable {
             opens++;beforeOpen.run();if(failOpens>0){failOpens--;throw new java.io.IOException("test open failure");}
             if(!realUdp){var io=new MemoryIo(port,address,received);return lastIo=new UdpEndpoint.DatagramIo(){
                 public UdpEndpoint.Datagram receive()throws java.io.IOException{return io.receive();}
-                public void send(byte[] wire,InetSocketAddress target)throws java.io.IOException{io.send(wire,target);}
+                public void send(byte[] wire,InetSocketAddress target)throws java.io.IOException{sentTo.add(target);io.send(wire,target);}
                 public void close(){io.close();afterIoClose.run();}
             };}
             DatagramSocket socket=new DatagramSocket(new InetSocketAddress("127.0.0.1",port));
@@ -218,6 +227,7 @@ final class LanControllerHarness implements AutoCloseable {
                     return new UdpEndpoint.Datagram(packet.wire(),new InetSocketAddress(source,packet.source().getPort()));
                 }
                 public void send(byte[] wire,InetSocketAddress target)throws java.io.IOException {
+                    sentTo.add(target);
                     // 試験のパケットは例外なく127.0.0.1にだけ送る。
                     io.send(wire,new InetSocketAddress(InetAddress.getByName("127.0.0.1"),target.getPort()));
                 }
