@@ -676,6 +676,7 @@ final class DhtSim {
         void allPublished() {
             if(l0!=0)return;
             tPub=now;
+            versionSnapshot("verPub");
             if(cfg.expiry()){
                 l0=tPub+HOURS*3600L*SEC+15*60*SEC;
                 for(SimNode n:all)if(n.dht)for(int k=1;k<=HOURS;k++){
@@ -710,7 +711,7 @@ final class DhtSim {
 
         void startLookupPhase() {
             lookupPhaseStarted=true;
-            slotSnapshot("snapL0");
+            slotSnapshot("snapL0");versionSnapshot("ver");
             if(!cfg.expiry()){
                 if(cfg.evilPercent()>0){
                     for(SimNode n:all)if(n.dht&&n.evil==0&&n.index>0){revokedNode=n;break;}
@@ -837,6 +838,43 @@ final class DhtSim {
         }
 
         /**
+         * DTAK-16 の調べ: 期限内の版がどこに残っているかを数える（計測だけ。dhtsim.verSnap=true のときだけ）。
+         * <p>
+         * DTAK-16 investigation: count where each version is held (measurement only; only with dhtsim.verSnap=true).
+         */
+        void versionSnapshot(String tag) {
+            if(!Boolean.getBoolean("dhtsim.verSnap"))return;
+            List<SimNode> holders=new ArrayList<>();
+            for(SimNode x:all)if(x.dht&&!x.departed)holders.add(x);
+            long keys=0,latest=0,old=0,top20Latest=0,top20Old=0,top20None=0,oldCloserThanLatest=0,keysWithOld=0,pubActive=0,keysNoLatestTop20=0;
+            long[] oldRankHist=new long[6];
+            for(SimNode p:all){
+                if(!p.dht||p.departed||p.rec==null)continue;
+                keys++;if(p.pub.active())pubActive++;
+                final DhtId key=p.rec.key();
+                holders.sort((a,b)->key.compareDistance(a.id,b.id));
+                int bestOld=-1,bestLatest=-1,t20l=0;boolean anyOld=false;
+                for(int i=0;i<holders.size();i++){
+                    Optional<DiscoveryRecord> r=holders.get(i).store.get(key);
+                    if(r.isEmpty()){if(i<DhtLimits.K)top20None++;continue;}
+                    if(r.get().version()>=p.version){latest++;if(bestLatest<0)bestLatest=i;if(i<DhtLimits.K){top20Latest++;t20l++;}}
+                    else{old++;anyOld=true;if(bestOld<0)bestOld=i;if(i<DhtLimits.K)top20Old++;}
+                }
+                if(anyOld)keysWithOld++;
+                if(t20l==0)keysNoLatestTop20++;
+                if(bestOld>=0&&(bestLatest<0||bestOld<bestLatest))oldCloserThanLatest++;
+                if(bestOld>=0)oldRankHist[bestOld<20?0:bestOld<40?1:bestOld<80?2:bestOld<160?3:bestOld<320?4:5]++;
+            }
+            counts.put(tag+".keys",keys);counts.put(tag+".pubActive",pubActive);
+            counts.put(tag+".latestCopies",latest);counts.put(tag+".oldCopies",old);
+            counts.put(tag+".top20Latest",top20Latest);counts.put(tag+".top20Old",top20Old);counts.put(tag+".top20None",top20None);
+            counts.put(tag+".keysWithOld",keysWithOld);counts.put(tag+".keysNoLatestTop20",keysNoLatestTop20);
+            counts.put(tag+".oldCloserThanLatest",oldCloserThanLatest);
+            String[] rn={"lt20","lt40","lt80","lt160","lt320","ge320"};
+            for(int i=0;i<6;i++)counts.put(tag+".bestOldRank."+rn[i],oldRankHist[i]);
+        }
+
+        /**
          * DTAK-16: 枠の中身を数える（計測だけ）。
          * <p>
          * DTAK-16: count what fills the slots (measurement only).
@@ -883,7 +921,9 @@ final class DhtSim {
             long gap=cfg.nodes()<=1024?2*SEC:250*MS;gapNanos=gap;
             for(int i=0;i<cfg.nodes();i++){final int idx=i;at(START+i*gap,()->join(idx));}
             long joinEnd=START+(long)cfg.nodes()*gap;
-            at(joinEnd+60*SEC,this::startPublishPhase);
+            // DTAK-16 の調べ: dhtsim.publishDelaySec で公開の始まりを遅らせられる（既定 60 秒。計測だけ）。
+            // DTAK-16 investigation: dhtsim.publishDelaySec delays the start of publishing (default 60 seconds; measurement only).
+            at(joinEnd+Long.getLong("dhtsim.publishDelaySec",60L)*SEC,this::startPublishPhase);
             while(!queue.isEmpty()&&!finished){
                 Ev e=queue.poll();now=e.at;
                 if(++events>cfg.eventLimit()){limitHit=true;break;}

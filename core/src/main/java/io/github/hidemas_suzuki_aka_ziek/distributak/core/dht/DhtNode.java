@@ -16,7 +16,12 @@ import java.util.function.LongSupplier;
  * Vは検証済みの不変の値。実際の署名・期限の検査と版の比較は核Bから渡す。
  */
 public final class DhtNode<V> {
-    /** COMPLETE は探し終えた場合のほかに、値を得て送った返事の決着がついた場合も含む。 */
+    /**
+     * COMPLETE は探し終えた場合のほかに、値を得たあと、値を返した一番近い相手より近い候補に聞き終えた場合（返事待ち・つなぎ中・聞く先が残らない場合）も含む（DTAK-16）。
+     * <p>
+     * COMPLETE covers a finished search and also, after a value, the case where the candidates closer than the nearest peer that returned a value
+     * have all been asked (no reply pending, nothing connecting, nothing left to ask; DTAK-16).
+     */
     public enum Stop { COMPLETE,QUERY_LIMIT,DEADLINE,CLOCK_RESET,NETWORK_CHANGED }
     @FunctionalInterface public interface Verifier<V> {
         /** 不正な記録はnullで断る。RuntimeExceptionも全て拒否として扱い、文は記録しない。引数はコピー。 */
@@ -41,13 +46,23 @@ public final class DhtNode<V> {
         /**
          * 返事をくれた近い相手を、距離の近い順に最大 K 台。番号だけの不変の一覧。
          * 終わり方が COMPLETE・QUERY_LIMIT・DEADLINE のときだけ出し、返事のない相手・待ちの相手は入れない。
-         * 値の探索（FIND_VALUE）では、値を得て早く終えるため、返事をくれた相手だけの一覧になる。STORE の送り先には使わない
+         * 値の探索（FIND_VALUE）では、値を返した相手より遠い候補には聞かずに終えるため、返事をくれた相手だけの一覧になる。STORE の送り先には使わない
          * （答え 190 (1)。STORE の送り先は FIND_NODE の結果から決める）。
+         * <p>
+         * Peers that replied, nearest first, at most K. An immutable list of ids only.
+         * Given only when the stop is COMPLETE, QUERY_LIMIT or DEADLINE; peers that did not reply or are still pending are left out.
+         * In a value lookup (FIND_VALUE) candidates farther than the peer that returned the value are not asked, so the list holds only peers that replied. Do not use it for STORE destinations
+         * (answer 190 (1); STORE destinations come from a FIND_NODE result).
          */
         public List<Contact> closest(){return closest;}
         @Override public String toString(){return "DHT lookup result";}
     }
-    /** RELEASED は案 B で最初の値の印のときに手放した握手待ち。完了の数・参照・近い順の一覧に入れず、握手そのものは閉じない。 */
+    /**
+     * RELEASED は案 B で値の印のときに手放した握手待ち（DTAK-16 から、値を返した一番近い相手より遠いものだけ）。完了の数・参照・近い順の一覧に入れず、握手そのものは閉じない。
+     * <p>
+     * RELEASED is a pending handshake let go at the value mark in plan B (since DTAK-16, only those farther than the nearest peer that returned a value).
+     * It is not counted as done, not referenced, not in the nearest list, and the handshake itself is not closed.
+     */
     private enum State { NEW,CONNECTING,WAITING,DONE,FAILED,RELEASED }
     private static final class Candidate {
         final Contact contact;
@@ -57,6 +72,12 @@ public final class DhtNode<V> {
         int retries;
         /** 初めての BUSY を配送側へ知らせたか（1 つの候補につき 1 回だけ）。 */
         boolean busyCounted;
+        /**
+         * 最後に BUSY と答えた poll の回（値の印のあと、その回に BUSY だった近い候補は待たない。DTAK-16）。
+         * <p>
+         * The poll pass in which this candidate last answered BUSY (after the value mark, a closer candidate that was BUSY in that pass is not waited for; DTAK-16).
+         */
+        long busyPass=-1;
         byte[] record;
         /** 検証済みの値を受けた順（同じ版で中身が違うとき、最初に受けたほうを残すため）。 */
         long order;
@@ -70,8 +91,24 @@ public final class DhtNode<V> {
         private Verifier<V> valueVerifier;
         private Comparator<V> valueVersions;
         private int queried,responded;
-        /** 最初の検証済みの値を受けたら立てる（FIND_NODE では立てない）。立ったら新しい問い合わせを出さない。 */
+        /**
+         * 最初の検証済みの値を受けたら立てる（FIND_NODE では立てない）。立ったら、値を返した相手より目標に近い候補にだけ問い合わせる（DTAK-16）。
+         * <p>
+         * Set on the first verified value (never in FIND_NODE). Once set, only candidates closer to the target than the peer that returned a value are asked (DTAK-16).
+         */
         private boolean valueMarked;
+        /**
+         * 検証済みの値を返した相手のうち、目標に一番近い相手の番号（値の印のあとの境目）。
+         * <p>
+         * The id of the peer closest to the target among those that returned a verified value (the boundary after the value mark).
+         */
+        private DhtId nearestValue;
+        /**
+         * poll の回の数。
+         * <p>
+         * The count of poll passes.
+         */
+        private long pass;
         private long receivedOrder;
         private Result<V> result;
         private Lookup(DhtId target,boolean findValue,long now,Verifier<V> verifier,Comparator<V> versions) {
@@ -153,10 +190,12 @@ public final class DhtNode<V> {
                     }
                 } else if(candidate.state==State.CONNECTING)advance(candidate,now);
             }
-            // 値の印のあとは新しい問い合わせを出さない（送った問い合わせの再送と 6 秒の失敗は上で済ませた）。
-            if(!valueMarked)for(Candidate candidate:closest()) {
+            // 値の印のあとは、値を返した相手より目標に近い候補にだけ新しく問い合わせる（DTAK-16。送った問い合わせの再送と 6 秒の失敗は上で済ませた）。
+            // After the value mark, new queries go only to candidates closer to the target than the peer that returned a value (DTAK-16; resends and the 6-second failure of sent queries were handled above).
+            pass++;
+            for(Candidate candidate:closest()) {
                 if(inFlight()>=DhtLimits.ALPHA||queried>=DhtLimits.MAX_QUERIES)break;
-                if(candidate.state!=State.NEW)continue;
+                if(candidate.state!=State.NEW||!wanted(candidate))continue;
                 // 握手を始める・送る・諦めるときに 1 回だけ queried を足す。BUSY は NEW のまま残して数えない。
                 switch(prepare(candidate.contact)) {
                     case READY -> {queried++;send(candidate,now);}
@@ -164,6 +203,7 @@ public final class DhtNode<V> {
                     case UNAVAILABLE -> {candidate.state=State.FAILED;queried++;unavailableFailed=inc(unavailableFailed);}
                     case BUSY -> {
                         // NEW のまま。ほかの NEW を先に試す。初めての BUSY だけ 1 回、配送側へ知らせる（聞き直しでは数えない）。
+                        candidate.busyPass=pass;
                         if(!candidate.busyCounted) {
                             candidate.busyCounted=true;
                             try{transport.firstBusy(candidate.contact);}catch(RuntimeException ignored){/* 件数の知らせの失敗で探索は変えない */}
@@ -172,8 +212,10 @@ public final class DhtNode<V> {
                 }
             }
             if(count(State.WAITING)!=0)return;
-            if(valueMarked){finish(Stop.COMPLETE);return;}
-            boolean remaining=false;for(Candidate candidate:closest())if(candidate.state==State.NEW){remaining=true;break;}
+            // 値の印のあとは、この回に BUSY と答えた近い候補を待たない（答えない相手として扱う）。
+            // After the value mark, closer candidates that answered BUSY in this pass are not waited for (treated as not answering).
+            boolean remaining=false;
+            for(Candidate candidate:closest())if(candidate.state==State.NEW&&wanted(candidate)&&!(valueMarked&&candidate.busyPass==pass)){remaining=true;break;}
             if(count(State.CONNECTING)!=0) {
                 // 握手が終わらなくても締切は延ばさない。128 に届いたら待たずに終える。
                 if(queried>=DhtLimits.MAX_QUERIES)finish(Stop.QUERY_LIMIT);
@@ -182,13 +224,37 @@ public final class DhtNode<V> {
             if(!remaining)finish(Stop.COMPLETE);
             else if(queried>=DhtLimits.MAX_QUERIES)finish(Stop.QUERY_LIMIT);
         }
-        /** 最初の検証済みの値で 1 回だけ印を立て、つなぎ中の候補を手放す（握手の試みは閉じず、queried は変えない）。 */
-        private void markValue() {
-            if(valueMarked)return;
-            valueMarked=true;
-            for(Candidate candidate:candidates.values())if(candidate.state==State.CONNECTING) {
+        /**
+         * 値の印のあとに、この候補へ新しく問い合わせるか。印の前は全ての候補、印のあとは値を返した一番近い相手より目標に近い候補だけ。
+         * <p>
+         * Whether to newly ask this candidate. Before the mark every candidate; after the mark only candidates closer to the target than the nearest peer that returned a value.
+         */
+        private boolean wanted(Candidate candidate) {
+            return !valueMarked||target.compareDistance(candidate.contact.id(),nearestValue)<0;
+        }
+        /**
+         * 検証済みの値を返した相手で印を立て（境目を近いほうへ動かし）、境目より遠いつなぎ中の候補を手放す（握手の試みは閉じず、queried は変えない）。
+         * 境目より近いつなぎ中の候補は手放さずに待つ（DTAK-16）。
+         * <p>
+         * Mark the lookup with the peer that returned a verified value (moving the boundary closer) and release connecting candidates farther than the boundary
+         * (the handshake attempt is not closed and queried does not change). Connecting candidates closer than the boundary are kept and waited for (DTAK-16).
+         */
+        private void markValue(DhtId holder) {
+            if(valueMarked&&target.compareDistance(holder,nearestValue)>=0)return;
+            valueMarked=true;nearestValue=holder;
+            for(Candidate candidate:candidates.values())if(candidate.state==State.CONNECTING&&!wanted(candidate)) {
                 candidate.state=State.RELEASED;connectingReleased=inc(connectingReleased);
             }
+        }
+        /**
+         * 値の印のあとで、もう聞く物が無いか（返事待ち・つなぎ中・境目より近い近い順 K 件の中の未照会が無い）。
+         * <p>
+         * Whether, after the value mark, nothing is left to ask (no waiting, no connecting, and no unasked candidate among the nearest K that is closer than the boundary).
+         */
+        private boolean valueSettled() {
+            if(!valueMarked||count(State.WAITING)!=0||count(State.CONNECTING)!=0)return false;
+            for(Candidate candidate:closest())if(candidate.state==State.NEW&&wanted(candidate))return false;
+            return true;
         }
         /** 握手待ちの候補を 1 つ進める。入ってから 90 秒で失敗。READY になったら送る（queried は足さない）。 */
         private void advance(Candidate candidate,long now) {
@@ -217,13 +283,15 @@ public final class DhtNode<V> {
             candidate.state=State.DONE;responded++;
             boolean carried=findValue&&record!=null&&verify(target,record,valueVerifier)!=null;
             if(carried) {
-                candidate.record=record.clone();candidate.order=++receivedOrder;markValue();
+                candidate.record=record.clone();candidate.order=++receivedOrder;markValue(candidate.contact.id());
             } else {
-                // 検証済みの値を運んだ返事の連絡先は候補に足さない（値の探索はもう近づけない）。
+                // 検証済みの値を運んだ返事の連絡先は候補に足さない（案 B のまま。境目より近い候補は、値の無い返事の連絡先から足す）。
+                // Contacts in a reply that carried a verified value are not added as candidates (unchanged from plan B; candidates closer than the boundary come from the contacts of replies without a value).
                 for(Contact contact:contacts){add(Objects.requireNonNull(contact));if(done())break;}
             }
-            // 印が立っていて、送った問い合わせの返事が片づいたら、poll を待たずにその場で終える。
-            if(valueMarked&&count(State.WAITING)==0)finish(Stop.COMPLETE);
+            // 印が立っていて、もう聞く物が無ければ、poll を待たずにその場で終える。近い候補が残れば poll で問い合わせる。
+            // If marked and nothing is left to ask, finish here without waiting for poll. If closer candidates remain, poll asks them.
+            if(valueSettled())finish(Stop.COMPLETE);
             return true;
         }
         @Override public String toString(){return "DHT lookup";}
@@ -295,7 +363,11 @@ public final class DhtNode<V> {
     long unavailableFailed(){return unavailableFailed;}
     /** つなぎ中が 90 秒に届いて FAILED にした候補の数（合計）。 */
     long connectingTimedOut(){return connectingTimedOut;}
-    /** 案 B で、最初の値の印のときに手放したつなぎ中の候補の数（合計。失敗にも時間切れにも入れない）。 */
+    /**
+     * 案 B で、値の印のときに手放したつなぎ中の候補の数（合計。失敗にも時間切れにも入れない。DTAK-16 から、境目より遠いものだけ）。
+     * <p>
+     * Connecting candidates let go at the value mark in plan B (total; counted neither as failed nor as timed out; since DTAK-16, only those farther than the boundary).
+     */
     long connectingReleased(){return connectingReleased;}
     /**
      * いま探索を新しく始められるか（終わっていない探索が同時の上限より少ないか）。読むだけで、時計も状態も変えない。

@@ -16,6 +16,11 @@ import static org.junit.jupiter.api.Assertions.*;
 /**
  * 案 B（答え 190〜194）: 値の探索は、最初の検証済みの値で印を付け、新しい問い合わせを止め、
  * つなぎ中の相手を手放し、送った問い合わせの返事が片づいたら終える。値は全ての検証済みの値から版が一番新しいものを選ぶ。
+ * DTAK-16 から、値を返した一番近い相手より目標に近い候補には印のあとも聞き、そのつなぎ中の相手は手放さない（DhtValueCloserTest）。
+ * <p>
+ * Plan B (answers 190 to 194): a value lookup marks itself on the first verified value, stops new queries,
+ * releases connecting peers, and finishes once the replies to sent queries are settled. The value is the newest version among all verified values.
+ * Since DTAK-16, candidates closer to the target than the nearest peer that returned a value are still asked after the mark, and such connecting peers are not released (DhtValueCloserTest).
  */
 class DhtPlanBTest {
     record Val(int version,int content){}
@@ -66,10 +71,23 @@ class DhtPlanBTest {
         p.reply(1,List.of(),bytes(7,1));
         assertFalse(lookup.done());
         p.reply(2,List.of(),null);
-        assertTrue(lookup.done(),"返事が片づいたらその場で終わる（poll を待たない）");
+        // DTAK-16: 値を返した 2 より近い 0x8010〜0x8023 が残るので、終えずに聞く。
+        // DTAK-16: 0x8010 to 0x8023, closer than peer 2 that returned the value, remain, so they are asked instead of finishing.
+        assertFalse(lookup.done());
+        int answered=3;
+        for(int turn=0;turn<20&&!lookup.done();turn++) {
+            p.node.poll();
+            for(;answered<p.script.sent.size();answered++) {
+                if(p.script.sent.get(answered).request().operation()==DhtTransport.Operation.FIND_VALUE) {
+                    p.reply(answered,List.of(),null);
+                }
+            }
+        }
+        assertTrue(lookup.done());
         assertEquals(DhtNode.Stop.COMPLETE,lookup.result().stop());
         assertEquals(new Val(7,1),lookup.result().value().orElseThrow());
-        assertEquals(3,lookup.result().queried());assertEquals(3,lookup.result().responded());
+        assertEquals(23,lookup.result().queried(),"最初の 3 台と、2 より近い 20 台");
+        assertEquals(23,lookup.result().responded());
     }
     // B: 期限に届いても、受け取った値は捨てない（receive の道と poll の道）。
     @Test void deadlineWithAValueReturnsTheValueThroughReceive() {
@@ -98,7 +116,8 @@ class DhtPlanBTest {
             assertTrue(lookup.done());assertEquals(9,lookup.result().value().orElseThrow().version());
         }
     }
-    // D: 印のあとは新しい問い合わせを出さない。送った問い合わせの 3 秒の再送と 6 秒の失敗は残る。
+    // D: 印のあと、値を返した相手（ここでは一番近い 1）より近い候補が無ければ、新しい問い合わせを出さない。送った問い合わせの 3 秒の再送と 6 秒の失敗は残る。
+    // D: after the mark, no new queries are sent when no candidate is closer than the peer that returned the value (here the closest, peer 1). The 3-second resend and 6-second failure of sent queries stay.
     @Test void afterTheMarkNoNewQueriesAreSentButResendAndFailureStay() {
         var p=new P();p.seed(1,2,3,4,5,6,7,8);var lookup=p.node.findValue(TARGET);p.node.poll();
         assertEquals(3,p.script.sent.size());
@@ -145,12 +164,14 @@ class DhtPlanBTest {
         assertEquals(0,p.node.connectingTimedOut());assertEquals(0,p.node.unavailableFailed());
         assertEquals(lookup.result().queried(),lookup.result().responded()+p.node.connectingReleased());
     }
+    // 境目（値を返した 1）より遠いつなぎ中だけが残るなら、印でその場で終わる。
+    // If only connecting peers farther than the boundary (peer 1, which returned the value) remain, the lookup ends at the mark.
     @Test void aLookupWithOnlyConnectingPeersLeftFinishesAtTheMark() {
         var p=new P();p.script.set(2,DhtTransport.Readiness.CONNECTING);p.script.set(3,DhtTransport.Readiness.CONNECTING);
         p.seed(1,2,3);var lookup=p.node.findValue(TARGET);p.node.poll();
         assertEquals(1,p.script.sent.size());
         p.reply(0,List.of(),bytes(6,1));
-        assertTrue(lookup.done(),"返事待ちが 0 なら、つなぎ中が残っていても終わる");
+        assertTrue(lookup.done(),"返事待ちが 0 で、残るつなぎ中が境目より遠いなら終わる");
         assertEquals(new Val(6,1),lookup.result().value().orElseThrow());assertEquals(2,p.node.connectingReleased());
         assertFalse(p.node.isReferenced(DhtIdTest.id(2)));assertFalse(p.node.isReferenced(DhtIdTest.id(3)));
     }
