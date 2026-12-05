@@ -12,14 +12,16 @@ import java.util.function.Consumer;
 /**
  * 端末で 1 つだけ作り、グループごとの LanController を受け持つ（04 §8.4）。
  * 起動では、1 つ目の制御（今のまま作ったもの）を預かり、作業スレッドで 1 回だけ立ち直り（recover）を走らせてから、目録にある 2 つ目からの枠を開く。
- * 2 つ目からの消去では、そのグループの通信を止めて手放したあと、同じ作業スレッドの最後の仕事として枠ごと外し、その制御を捨てる。1 つ目には触れない。
- * 目録が壊れているときや目録に無い枠があるときは、1 つ目はそのまま動かし、2 つ目は開かずに固定文で知らせる。消すのは利用者が 2 つ目の消去を押したときだけ（9 章の 38）。
+ * 2 つ目からの消去では、先にその制御を一覧から外して捨て、そのグループの通信を止めて手放したあと、その制御の作業スレッドの最後の仕事として枠ごと外す。1 つ目には触れない。
+ * 目録が壊れているときや目録に無い枠があるとき（GroupInventory.Unreadable）だけ、1 つ目はそのまま動かし、2 つ目は開かずに UNREADABLE で知らせる。消すのは利用者が 2 つ目の消去を押したときだけ（9 章の 38）。
+ * ほかの失敗（一時的な読み書き・制御を作る失敗など）は UNOPENABLE で起動し直しを頼み、2 つ目は消さない（2026-12-05 の利用者の決定 A）。
  * 状態は作業スレッドだけで変え、読み出しは最後に決まった値を返す。Android に依らないので PC で試す。
  * <p>
  * Created once per device; it owns the per-group LanControllers (04 §8.4).
  * At start it holds the first controller (built as today), runs recovery once on the worker, then opens the second and later slots listed in the inventory.
- * Erasing a second or later group stops and releases that group's network, then removes the whole slot as the last task on the same worker and drops the controller. The first group is not touched.
- * When the inventory is broken or a slot is missing from it, the first group keeps running, the second is not opened and a fixed text is shown. Deletion happens only when the user presses erase for the second group (chapter 9 item 38).
+ * Erasing a second or later group first drops its controller from the list, stops and releases that group's network, then removes the whole slot as the last task on that controller's worker. The first group is not touched.
+ * Only when the inventory is broken or a slot is missing from it (GroupInventory.Unreadable), the first group keeps running, the second is not opened and UNREADABLE is shown. Deletion happens only when the user presses erase for the second group (chapter 9 item 38).
+ * Other failures (temporary I/O, failing to build the controller and so on) show UNOPENABLE asking for a restart, and the second group is not deleted (user decision A, 2026-12-05).
  * State changes only on the worker; readers get the last settled values. It does not depend on Android, so it is tested on a PC.
  */
 final class LanGroups implements AutoCloseable {
@@ -27,6 +29,9 @@ final class LanGroups implements AutoCloseable {
     static final String REMOVED="2 つ目のグループを消去しました";
     static final String REMOVE_FAILED="2 つ目のグループを消去できません。もう一度消去を押してください";
     static final String ADD_REFUSED="2 つ目のグループを足せません";
+    static final String UNOPENABLE="2 つ目のグループを開けません。ATAK を起動し直してください";
+    static final String REMOVE_REFUSED="2 つ目のグループを消去できません。この版では消せない保存があります";
+    static final String ADD_RESTART="2 つ目のグループを足せません。ATAK を起動し直してください";
 
     /**
      * 目録と枠の保存の口（製品は AndroidStateStore の static の口）。
@@ -89,6 +94,12 @@ final class LanGroups implements AutoCloseable {
     private volatile String notice;
     private volatile boolean broken;
     private boolean started,recovered,removing,closed;
+    // 止め損ねて消去したあと。次の起動まで足すのを断る（古い通信が残っているかもしれないため）。
+    // After an erase whose stop failed. Adding is refused until the next start (the old network may still be alive).
+    private boolean stuck;
+    // 起動で制御を作れなかった枠（消さない）と、消去のために止めて捨てたが外せなかった枠（消去を押し直せる）。
+    // Slots whose controller could not be built at start (not deleted), and slots stopped and dropped for erasing that could not be removed (erase can be pressed again).
+    private final Set<Integer> unopened=new java.util.TreeSet<>(),leftover=new java.util.TreeSet<>();
 
     /**
      * 1 つ目の制御と口から作る。
@@ -116,18 +127,28 @@ final class LanGroups implements AutoCloseable {
     private void startInternal() {
         if(started)return;
         started=true;
+        Set<Integer> listed;
         try {
             slots.recover();
-            Set<Integer> listed=slots.listed();
-            recovered=true;
-            for(int index:listed) {
-                if(index==0)continue;
-                open(slots.slot(index));
-            }
+            listed=slots.listed();
+        }catch(GroupInventory.Unreadable e) {
+            // 目録が壊れている・目録に無い枠があるときだけ、消去を出す（9 章の 38・決定 A）。1 つ目は止めない。消すのは利用者の操作を待つ。
+            // Only a broken inventory or a slot missing from it offers erasing (chapter 9 item 38, decision A). The first group is not stopped; deletion waits for the user.
+            broken=true;notice=UNREADABLE;return;
         }catch(Exception|LinkageError e) {
-            // 1 つ目は止めない。2 つ目は開かず、消すのは利用者の操作を待つ。
-            // The first group is not stopped. The second is not opened, and deletion waits for the user.
-            broken=true;notice=UNREADABLE;
+            // ほかの失敗（読み書き・鍵・リンクの枠など）は一時的とみなし、起動し直しを頼む。消去は勧めず、2 つ目は残す（決定 A）。
+            // Other failures (I/O, keys, a linked slot and so on) are treated as temporary and ask for a restart. Erasing is not offered and the second group stays (decision A).
+            notice=UNOPENABLE;return;
+        }
+        recovered=true;
+        for(int index:listed) {
+            if(index==0)continue;
+            try{open(slots.slot(index));}
+            catch(Exception|LinkageError e) {
+                // 制御を作る失敗は、例外の型によらず一時的とみなす（決定 A）。枠は目録に残し、足すのも消すのも断る。
+                // A failure to build the controller is treated as temporary whatever the exception type (decision A). The slot stays listed; adding and erasing are refused.
+                unopened.add(index);notice=UNOPENABLE;
+            }
         }
     }
     private void open(GroupSlot slot)throws Exception {
@@ -142,7 +163,11 @@ final class LanGroups implements AutoCloseable {
      */
     void add(){submit(this::addInternal);}
     private void addInternal() {
-        if(!recovered||broken||removing||running.size()>=GroupSlot.MAX_GROUPS){notice=ADD_REFUSED;return;}
+        // 読めない・開けないの固定文は、断っても上書きしない（そちらのほうが直し方を伝える）。
+        // The unreadable and unopenable texts are not overwritten when refusing (they tell how to recover).
+        if(broken||UNOPENABLE.equals(notice))return;
+        if(stuck){notice=ADD_RESTART;return;}
+        if(!recovered||removing||running.size()+unopened.size()+leftover.size()>=GroupSlot.MAX_GROUPS){notice=ADD_REFUSED;return;}
         GroupSlot slot;
         try{slot=slots.add();}
         catch(Exception|LinkageError e){notice=ADD_REFUSED;return;}
@@ -157,37 +182,64 @@ final class LanGroups implements AutoCloseable {
 
     /**
      * 2 つ目からのグループを消去する（枠ごと外す。9 章の 35・決定 a）。1 つ目は今の消去（LanController.erase）を使うので、ここでは何もしない。
-     * 制御が動いていれば、その作業スレッドで止めて手放したあとで外す。壊れているときは、目録を読まずに外す（9 章の 38）。
+     * 制御が動いていれば、その作業スレッドで止めて手放したあとで外す。止め損ねても外すが、次の起動まで足すのを断る（ADD_RESTART）。
+     * 外すのに失敗したときは、制御は止めて捨てたまま枠が残り、もう一度押せば外し直す。壊れているときは、目録を読まずに外す（9 章の 38）。
+     * 起動で開けなかった枠（UNOPENABLE）は消さない。
      * <p>
      * Erases a second or later group (removing the whole slot; chapter 9 item 35, decision a). The first group uses the current erase (LanController.erase), so nothing happens here.
-     * If its controller is running, the slot is removed on that controller's worker after it stops and releases. While broken, slots are removed without reading the inventory (chapter 9 item 38).
+     * If its controller is running, the slot is removed on that controller's worker after it stops and releases. Even if stopping fails the slot is removed, but adding is refused until the next start (ADD_RESTART).
+     * If removing fails, the controller stays stopped and dropped while the slot remains; pressing again removes it. While broken, slots are removed without reading the inventory (chapter 9 item 38).
+     * A slot that failed to open at start (UNOPENABLE) is not deleted.
      * @param index 消す枠の番号。The slot number to erase.
      */
     void remove(int index){submit(()->removeInternal(index));}
     private void removeInternal(int index) {
         if(index<=0||index>=GroupSlot.MAX_GROUPS||removing)return;
-        if(broken){finishRemoval(attempt(slots::reset),true);return;}
+        if(broken) {
+            String result=attempt(slots::reset);
+            if(REMOVED.equals(result)) {
+                // 目録は 1 つ目だけに書き直したので、次の起動を待たずに足せる（必修 1）。
+                // The inventory now lists only the first slot, so adding works without waiting for the next start (required 1).
+                broken=false;recovered=true;leftover.clear();
+            }
+            notice=result;return;
+        }
         LanController controller=running.remove(index);
         if(controller==null) {
-            // 開けなかった枠（制御が無い）は、そのまま外す。
-            // A slot that could not be opened (no controller) is removed directly.
-            if(recovered)finishRemoval(attempt(()->slots.remove(index)),false);
+            // 消去のために止めて捨てたが外せなかった枠だけ、そのまま外し直す。起動で開けなかった枠は消さない（決定 A）。
+            // Only a slot that was stopped and dropped for erasing but could not be removed is removed again directly. A slot that failed to open at start is not deleted (decision A).
+            if(leftover.contains(index))finishRemoval(index,attempt(()->slots.remove(index)));
             return;
         }
+        // 先に一覧から外して画面から外し（制御を捨てる）、そのグループを止めて手放したあと、その作業スレッドの最後の仕事として枠を外す。
+        // First drop it from the list and the screen (discarding the controller), then stop and release that group, then remove the slot as the last task on its worker.
         removing=true;
-        boolean closing=controller.closeThen(()->{
-            boolean removed=attempt(()->slots.remove(index));
-            submit(()->{removing=false;finishRemoval(removed,false);});
-        });
-        if(!closing){removing=false;finishRemoval(attempt(()->slots.remove(index)),false);}
+        boolean closing;
+        try {
+            closing=controller.closeThen(clean->{
+                String result=REMOVE_FAILED;
+                try{result=attempt(()->slots.remove(index));}
+                finally {
+                    String settled=result;
+                    // removing と stuck は LanGroups の作業スレッドでだけ変える。after の中で Error が出ても戻す。
+                    // removing and stuck change only on the LanGroups worker. They are reset even if an Error occurs inside after.
+                    submit(()->{removing=false;if(!clean)stuck=true;finishRemoval(index,settled);});
+                }
+            });
+        }catch(RuntimeException e) {
+            removing=false;leftover.add(index);notice=REMOVE_FAILED;return;
+        }
+        if(!closing){removing=false;finishRemoval(index,attempt(()->slots.remove(index)));}
     }
     private interface Step { void run()throws Exception; }
-    private static boolean attempt(Step step) {
-        try{step.run();return true;}catch(Exception|LinkageError e){return false;}
+    private static String attempt(Step step) {
+        try{step.run();return REMOVED;}
+        catch(GroupInventory.Refused e){return REMOVE_REFUSED;}
+        catch(Exception|LinkageError e){return REMOVE_FAILED;}
     }
-    private void finishRemoval(boolean removed,boolean reset) {
-        if(removed&&reset)broken=false;
-        notice=removed?REMOVED:REMOVE_FAILED;
+    private void finishRemoval(int index,String result) {
+        if(REMOVED.equals(result))leftover.remove(index);else leftover.add(index);
+        notice=result;
     }
 
     /**

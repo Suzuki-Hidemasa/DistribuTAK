@@ -53,6 +53,9 @@ final class LanController implements AutoCloseable {
         Ticket(long screen,long network,LanRuntime.NetworkSnapshot snapshot){this.screen=screen;this.network=network;this.link=snapshot.link;this.revision=snapshot.revision;}
     }
     private static final class Unavailable extends Exception {Unavailable(String fixed){super(fixed);}}
+    // 手で入れたポートが、もう片方のグループと同じときの固定文（04 §8.4・9 章の 39 c）。
+    // The fixed text when a manual port equals the other group's (04 §8.4, chapter 9 item 39 c).
+    static final String PORT_TAKEN="もう片方のグループと違う番号を入れてください";
     private static final class Abandoned extends RuntimeException {}
     private static final class RenewalSaveFailure extends Exception {}
     static final class Status {
@@ -1694,7 +1697,7 @@ final class LanController implements AutoCloseable {
         try{if(endpoint.send(peer,plain)){tx++;message="試験DATAを送信しました";log("LAN_TEST_TX count="+tx);}else message="送信できません。セッションの確立を待ってください";}
         finally{Crypto.wipe(plain);}
     });}
-    void setPort(int port){submit(()->{requireReady();if(port<49152||port>65535)throw new Unavailable("49152〜65535の番号を入れてください");if(endpoint!=null)throw new Unavailable("通信中です");requireGroup();store.setPort(port,group);releaseGroup();message="ポートを保存しました";});}
+    void setPort(int port){submit(()->{requireReady();if(port<49152||port>65535)throw new Unavailable("49152〜65535の番号を入れてください");if(endpoint!=null)throw new Unavailable("通信中です");if(store.portTaken(port))throw new Unavailable(PORT_TAKEN);requireGroup();store.setPort(port,group);releaseGroup();message="ポートを保存しました";});}
     void disconnect(){submit(()->{reconnect.stop();stopNetwork();releaseGroup();message="通信を停止しました";main.accept(()->{if(!stopped)ui.hideSensitive();});});}
     void erase(){submit(this::eraseInternal);}
     private void eraseInternal()throws Exception {
@@ -2169,24 +2172,29 @@ final class LanController implements AutoCloseable {
         status.peer=member&&endpoint!=null&&dhtOn;
         main.accept(()->{if(!stopped)ui.render(status);});
     }
-    @Override public void close(){closeThen(()->{});}
+    @Override public void close(){closeThen(clean->{});}
     /**
      * 通信を止めてグループを手放したあとで、同じ作業スレッドの最後の仕事として after を走らせ、作業スレッドを閉じる。
      * 2 つ目からのグループを消去するときに、止まる前に保存を消さないために使う（04 §8.4）。
+     * after には、通信を止めて手放すまでが例外なく済んだかを渡す（済まなくても after は走る）。止め方と、1 つ目の close の動きは変えない。
      * <p>
      * After stopping the network and releasing the group, runs after as the last task on the same worker, then closes the worker.
      * Used when erasing a second or later group, so the store is never deleted before it stops (04 §8.4).
-     * @param after 止めたあとに走らせる仕事。The task to run after stopping.
+     * after receives whether stopping and releasing finished without an exception (after runs even when they did not). The stopping steps and the first group's close are unchanged.
+     * @param after 止めたあとに走らせる仕事。引数は止め切れたか。The task to run after stopping; its argument tells whether stopping succeeded.
      * @return 閉じ始めたら true。すでに閉じていたら false（after は走らない）。True when closing started; false when already closed (after does not run).
      */
-    synchronized boolean closeThen(Runnable after){
+    synchronized boolean closeThen(java.util.function.Consumer<Boolean> after){
         if(stopped)return false;
         stopped=true;generation.incrementAndGet();
         worker.execute(()->{
+            boolean[] clean={false};
             try {
-                try{stopNetwork();}catch(RuntimeException e){log("LAN_STOPPED");}
+                boolean network=true;
+                try{stopNetwork();}catch(RuntimeException e){network=false;log("LAN_STOPPED");}
                 finally{try{if(wifi!=null)wifi.close();}finally{releaseGroup();}}
-            }finally{after.run();}
+                clean[0]=network;
+            }finally{after.accept(clean[0]);}
         });worker.close();
         return true;
     }

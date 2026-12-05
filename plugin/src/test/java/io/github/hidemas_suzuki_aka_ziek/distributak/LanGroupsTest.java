@@ -24,6 +24,7 @@ public class LanGroupsTest {
     private final LanControllerHarness.Queue work=new LanControllerHarness.Queue();
     private final List<LanControllerHarness> harnesses=new ArrayList<>();
     private Runnable beforeRemove=()->{};
+    private Exception recoverFailure;
 
     @Before public void setUp()throws Exception {
         root=Files.createTempDirectory("distributak-lan-groups-");
@@ -41,7 +42,7 @@ public class LanGroupsTest {
      * Passes the inventory operations to the real inventory while recording the call order.
      */
     private final LanGroups.Slots slots=new LanGroups.Slots(){
-        public void recover()throws Exception{calls.add("recover");inventory.recover(keys,keys,file->{});}
+        public void recover()throws Exception{calls.add("recover");if(recoverFailure!=null)throw recoverFailure;inventory.recover(keys,keys,file->{});}
         public Set<Integer> listed()throws Exception{calls.add("listed");return inventory.slots();}
         public GroupSlot slot(int index){return GroupSlot.of(root.toFile(),index);}
         public GroupSlot add()throws Exception{
@@ -216,10 +217,11 @@ public class LanGroupsTest {
         assertSameFiles(firstBefore,snapshot(firstSlot));
         assertSameFiles(secondBefore,snapshot(secondSlot));
         assertTrue(keys.aliases.contains(secondSlot.alias));
-        // 壊れているあいだは、グループを足さない。
-        // While broken, no group is added.
+        // 壊れているあいだは、グループを足さない。固定文は上書きしない。
+        // While broken, no group is added. The fixed text is not overwritten.
         groups.add();drainAll();
         assertFalse(calls.contains("add"));
+        assertEquals(LanGroups.UNREADABLE,groups.notice());
         // 利用者が 2 つ目の消去を押したときだけ消す。
         // Deletion happens only when the user presses erase for the second group.
         groups.remove(1);drainAll();
@@ -308,5 +310,187 @@ public class LanGroupsTest {
         groups.add();groups.remove(1);drainAll();
         assertFalse(calls.contains("add"));
         assertFalse(calls.contains("remove:1"));
+    }
+
+    @Test public void addingWorksRightAfterTheBrokenInventoryIsReset()throws Exception {
+        // 必修 1: reset が成功したら、次の起動を待たずに 2 つ目を足せる。
+        // Required 1: once reset succeeds, a second group can be added without waiting for the next start.
+        populate(0);populate(1);
+        Files.write(root.resolve(GroupInventory.FILE),new byte[]{1,2,3});
+        var groups=groups(harness());
+        groups.start();drainAll();
+        assertTrue(groups.broken());
+        groups.remove(1);drainAll();
+        assertEquals(LanGroups.REMOVED,groups.notice());
+        groups.add();drainAll();
+        assertTrue(calls.contains("add"));
+        assertNotNull(groups.controller(1));
+        assertNull(groups.notice());
+        assertEquals(Set.of(0,1),inventory.slots());
+    }
+
+    @Test public void temporaryRecoveryFailureAsksForRestartAndKeepsTheSecond()throws Exception {
+        // 決定 A: 一時的な読み書きの失敗は「起動し直してください」。消去は勧めず、2 つ目は残す。
+        // Decision A: a temporary read/write failure asks for a restart. Erasing is not offered and the second group stays.
+        populate(0);inventory.reserve();GroupSlot second=populate(1);
+        var before=snapshot(second);
+        recoverFailure=new java.io.IOException("private detail");
+        var a=harness();
+        var groups=groups(a);
+        groups.start();drainAll();
+        assertEquals(LanGroups.UNOPENABLE,groups.notice());
+        assertFalse(groups.broken());
+        assertNull(groups.controller(1));
+        assertTrue(a.ui.last.ready);
+        // 足さない・消さない。固定文はそのまま。
+        // Nothing is added or deleted. The fixed text stays.
+        groups.add();groups.remove(1);drainAll();
+        assertEquals(List.of("recover"),calls);
+        assertEquals(LanGroups.UNOPENABLE,groups.notice());
+        assertSameFiles(before,snapshot(second));
+        assertEquals(Set.of(0,1),inventory.slots());
+    }
+
+    @Test public void controllerFailureAtStartAsksForRestartEvenForSecurityExceptions()throws Exception {
+        // 決定 A: 制御を作る失敗は、例外の型によらず「起動し直してください」（型で分けない）。
+        // Decision A: a failure to build the controller asks for a restart whatever the exception type (not split by type).
+        populate(0);inventory.reserve();GroupSlot second=populate(1);
+        var before=snapshot(second);
+        LanGroups.Controllers failing=slot->{calls.add("open:"+slot.index);throw new SecurityException("private detail");};
+        var groups=new LanGroups(harness().controller,slots,failing,work,Runnable::run);
+        groups.start();drainAll();
+        assertEquals(List.of("recover","listed","open:1"),calls);
+        assertEquals(LanGroups.UNOPENABLE,groups.notice());
+        assertFalse(groups.broken());
+        // 開けなかった枠は目録に残り、足すのも消すのも断る（固定文はそのまま）。
+        // The unopened slot stays listed; adding and erasing are refused (the fixed text stays).
+        groups.add();groups.remove(1);drainAll();
+        assertFalse(calls.contains("add"));
+        assertFalse(calls.contains("remove:1"));
+        assertEquals(LanGroups.UNOPENABLE,groups.notice());
+        assertSameFiles(before,snapshot(second));
+        assertEquals(Set.of(0,1),inventory.slots());
+    }
+
+    @Test public void linkedSecondSlotAtStartAsksForRestartNotErase()throws Exception {
+        // リンクの枠は「目録が壊れている・目録に無い枠」に当たらないので、消去を勧めない。
+        // A linked slot is neither a broken inventory nor a slot missing from it, so erasing is not offered.
+        populate(0);inventory.reserve();
+        Path elsewhere=Files.createDirectories(root.resolve("elsewhere"));
+        Files.createSymbolicLink(GroupSlot.of(root.toFile(),1).directory.toPath(),elsewhere);
+        var groups=groups(harness());
+        groups.start();drainAll();
+        assertEquals(LanGroups.UNOPENABLE,groups.notice());
+        assertFalse(groups.broken());
+        assertTrue(Files.isDirectory(elsewhere));
+    }
+
+    @Test public void slotBeyondTheLimitCannotBeErasedAndSaysSo()throws Exception {
+        // 上限の外の枠は「目録に無い枠」として知らせるが、消去は何度押しても断るので、別の文にする。
+        // A slot beyond the limit is reported as missing from the inventory, but erasing is always refused, so a different text is shown.
+        populate(0);
+        Path beyond=Files.createDirectories(root.resolve("distributak-slot2"));
+        Files.write(beyond.resolve("state.bin"),new byte[]{9});
+        var groups=groups(harness());
+        groups.start();drainAll();
+        assertEquals(LanGroups.UNREADABLE,groups.notice());
+        groups.remove(1);drainAll();
+        assertEquals(LanGroups.REMOVE_REFUSED,groups.notice());
+        assertTrue(groups.broken());
+        assertTrue(Files.exists(beyond.resolve("state.bin")));
+    }
+
+    @Test public void closeThenReportsWhetherTheNetworkStoppedCleanly()throws Exception {
+        var clean=harness();clean.create();
+        Boolean[] cleanResult={null};
+        assertTrue(clean.controller.closeThen(stopped->cleanResult[0]=stopped));
+        clean.drain();
+        assertEquals(Boolean.TRUE,cleanResult[0]);
+        // 止めたあとの closeThen は false を返し、after を走らせない。
+        // closeThen after stopping returns false and does not run after.
+        assertFalse(clean.controller.closeThen(stopped->{throw new AssertionError("must not run");}));
+        // stopNetwork が投げても、手放してから after に false を渡す。
+        // Even when stopNetwork throws, after receives false once the group is released.
+        var failing=harness();failing.create();
+        failing.main.close();
+        Boolean[] failingResult={null};
+        assertTrue(failing.controller.closeThen(stopped->failingResult[0]=stopped));
+        failing.work.drain();
+        assertEquals(Boolean.FALSE,failingResult[0]);
+        assertEquals(1,Collections.frequency(failing.logs,"LAN_STOPPED"));
+    }
+
+    @Test public void removalAfterAFailedStopStillDeletesButRefusesAddingUntilRestart()throws Exception {
+        populate(0);inventory.reserve();GroupSlot second=populate(1);
+        var groups=groups(harness());
+        groups.start();drainAll();
+        var b=opened.get(1);
+        b.create();
+        b.main.close();
+        groups.remove(1);drainAll();
+        assertEquals(LanGroups.REMOVED,groups.notice());
+        assertFalse(second.directory.exists());
+        assertEquals(Set.of(0),inventory.slots());
+        groups.add();drainAll();
+        assertFalse(calls.contains("add"));
+        assertEquals(LanGroups.ADD_RESTART,groups.notice());
+    }
+
+    @Test public void removalOfAnAlreadyClosedControllerRemovesDirectly()throws Exception {
+        populate(0);inventory.reserve();GroupSlot second=populate(1);
+        var groups=groups(harness());
+        groups.start();drainAll();
+        var b=opened.get(1);
+        b.controller.close();b.drain();
+        groups.remove(1);drainAll();
+        assertEquals(LanGroups.REMOVED,groups.notice());
+        assertFalse(second.directory.exists());
+        groups.add();drainAll();
+        assertNotNull(groups.controller(1));
+    }
+
+    @Test public void closingDuringRemovalStillFinishesTheRemoval()throws Exception {
+        populate(0);inventory.reserve();GroupSlot second=populate(1);
+        var a=harness();
+        var groups=groups(a);
+        groups.start();drainAll();
+        groups.remove(1);
+        work.drain();
+        groups.close();
+        drainAll();
+        assertTrue(calls.contains("remove:1"));
+        assertFalse(second.directory.exists());
+        assertTrue(work.closed);
+        assertTrue(a.work.closed);
+    }
+
+    @Test public void anErrorInsideTheRemovalStillAllowsAnotherTry()throws Exception {
+        populate(0);inventory.reserve();GroupSlot second=populate(1);
+        var groups=groups(harness());
+        groups.start();drainAll();
+        int[] errors={1};
+        beforeRemove=()->{if(errors[0]-->0)throw new AssertionError("simulated Error");};
+        groups.remove(1);
+        try{drainAll();fail("the Error must reach the worker");}catch(AssertionError expected){assertEquals("simulated Error",expected.getMessage());}
+        drainAll();
+        groups.remove(1);drainAll();
+        assertEquals(LanGroups.REMOVED,groups.notice());
+        assertFalse(second.directory.exists());
+    }
+
+    @Test public void manualPortEqualToTheOtherGroupIsRefusedWithAFixedText()throws Exception {
+        // 決定 B: 手で入れたポートがもう片方と同じなら断る。自分の今の値や違う値は通る。
+        // Decision B: a manual port equal to the other group's is refused. The own current value or a different value passes.
+        var f=harness();
+        f.disk.takenPorts.add(50000);
+        f.controller.setPort(50000);f.drain();
+        assertTrue(f.ui.last.text.contains(LanController.PORT_TAKEN));
+        assertNotEquals(50000,f.disk.port);
+        int own=f.disk.port;
+        f.controller.setPort(own);f.drain();
+        assertTrue(f.ui.last.text.contains("ポートを保存しました"));
+        f.controller.setPort(50001);f.drain();
+        assertTrue(f.ui.last.text.contains("ポートを保存しました"));
+        assertEquals(50001,f.disk.port);
     }
 }

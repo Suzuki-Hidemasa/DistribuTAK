@@ -45,4 +45,49 @@ public class LanSupportTest {
         assertEquals("LAN_TEST_RX count=1",LanSupport.receipt(1));
         assertFalse(LanSupport.receipt(1).contains("DT-LAN-TEST"));
     }
+    private static java.io.File settingsOf(java.io.File root,int index)throws Exception {
+        var directory=GroupSlot.of(root,index).directory;
+        java.nio.file.Files.createDirectories(directory.toPath());
+        return new java.io.File(directory,"settings.bin");
+    }
+    @Test public void otherPortsReadsWithoutTouchingTheWriterFiles()throws Exception {
+        // 決定 B・推奨 4: ほかの枠の設定は素で読み、書きかけ（.new）を消さない・書かない。
+        // Decision B, recommendation 4: other slots' settings are read raw; an in-progress write (.new) is not deleted and nothing is written.
+        var root=java.nio.file.Files.createTempDirectory("distributak-ports-").toFile();
+        var first=settingsOf(root,0);
+        java.nio.file.Files.write(first.toPath(),new StateSettings(50123,0,0,0,0).encode());
+        var writing=new java.io.File(first+".new");
+        java.nio.file.Files.write(writing.toPath(),new byte[]{1,2});
+        long modified=first.lastModified();
+        assertEquals(Set.of(50123),LanSupport.otherPorts(root,1));
+        assertTrue(writing.exists());
+        assertEquals(modified,first.lastModified());
+        // 自分の枠は数えない。
+        // The own slot is not counted.
+        assertEquals(Set.of(),LanSupport.otherPorts(root,0));
+    }
+    @Test public void otherPortsPrefersTheBackupOfALegacyWrite()throws Exception {
+        // 古い AtomicFile は書くあいだ元を .bak に残すので、.bak があればそちらを読む。
+        // An old AtomicFile keeps the original in .bak while writing, so .bak is read when it exists.
+        var root=java.nio.file.Files.createTempDirectory("distributak-ports-").toFile();
+        var first=settingsOf(root,0);
+        java.nio.file.Files.write(new java.io.File(first+".bak").toPath(),new StateSettings(50200,0,0,0,0).encode());
+        java.nio.file.Files.write(first.toPath(),new byte[]{1});
+        assertEquals(Set.of(50200),LanSupport.otherPorts(root,1));
+        assertTrue(new java.io.File(first+".bak").exists());
+    }
+    @Test public void otherPortsSkipsBrokenLinkedAndMissingSlotsWithoutThrowing()throws Exception {
+        var root=java.nio.file.Files.createTempDirectory("distributak-ports-").toFile();
+        assertEquals(Set.of(),LanSupport.otherPorts(root,0));
+        var first=settingsOf(root,0);
+        java.nio.file.Files.write(first.toPath(),new byte[]{1,2,3});
+        assertEquals(Set.of(),LanSupport.otherPorts(root,1));
+        assertArrayEquals(new byte[]{1,2,3},java.nio.file.Files.readAllBytes(first.toPath()));
+        // 1 つ目の初回の道から呼ぶので、2 つ目がリンクでも投げない。
+        // It is called on the first slot's first-draw path, so it does not throw even when the second is a link.
+        var elsewhere=java.nio.file.Files.createDirectories(root.toPath().resolve("elsewhere"));
+        java.nio.file.Files.write(elsewhere.resolve("settings.bin"),new StateSettings(50300,0,0,0,0).encode());
+        java.nio.file.Files.createSymbolicLink(GroupSlot.of(root,1).directory.toPath(),elsewhere);
+        assertEquals(Set.of(),LanSupport.otherPorts(root,0));
+    }
 }

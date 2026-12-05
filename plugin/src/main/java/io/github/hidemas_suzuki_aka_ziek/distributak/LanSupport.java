@@ -30,6 +30,48 @@ final class LanSupport {
     // The redraw limit. There is only one other slot, so repeated hits are practically impossible.
     private static final int PORT_DRAWS=16;
     /**
+     * ほかの枠の設定に書いたポート（04 §8.4・9 章の 39 c）。暗号の包みは開かない。
+     * 設定のファイルは素で読むだけで、消す・名前を変える・書くことはしない（AtomicFile で読むと、ほかのスレッドの書きかけを消しうるため）。
+     * 古い AtomicFile が書くあいだ元を残す .bak があれば、先にそちらを読む。読めない枠・リンクの枠は飛ばし、決して投げない（1 つ目の初回の道からも呼ぶため）。
+     * <p>
+     * Ports written in the other slots' settings (04 §8.4, chapter 9 item 39 c). No encrypted envelope is opened.
+     * The settings file is only read raw; nothing is deleted, renamed or written (reading through AtomicFile could delete another thread's in-progress write).
+     * If the .bak an old AtomicFile keeps while writing exists, it is read first. Unreadable or linked slots are skipped and it never throws (it is also called on the first slot's first-draw path).
+     * @param root 保存の根。The storage root.
+     * @param own 自分の枠の番号（数えない）。The own slot number (not counted).
+     * @return ほかの枠のポート。Ports of the other slots.
+     */
+    static Set<Integer> otherPorts(java.io.File root,int own) {
+        Set<Integer> ports=new HashSet<>();
+        for(int index=0;index<GroupSlot.MAX_GROUPS;index++) {
+            if(index==own)continue;
+            try {
+                java.io.File base=new java.io.File(GroupSlot.of(root,index).checked().directory,"settings.bin");
+                for(java.io.File file:new java.io.File[]{new java.io.File(base+".bak"),base}) {
+                    Integer port=settingsPort(file);
+                    if(port!=null){ports.add(port);break;}
+                }
+            }catch(RuntimeException ignored) {
+                // リンクの枠は読まない。ぶつかっても、あとから開く側の待ち受けが失敗するだけ。
+                // A linked slot is not read. A clash only makes the later listener fail.
+            }
+        }
+        return ports;
+    }
+    private static Integer settingsPort(java.io.File file) {
+        if(!GroupSlot.plain(file)||!file.isFile()||file.length()>StateSettings.MAX_BYTES)return null;
+        byte[] buffer=new byte[StateSettings.MAX_BYTES+1],config=null;
+        try(java.io.InputStream in=new java.io.FileInputStream(file)) {
+            int length=0;
+            for(int read;length<buffer.length&&(read=in.read(buffer,length,buffer.length-length))>0;)length+=read;
+            if(length>StateSettings.MAX_BYTES)return null;
+            config=Arrays.copyOf(buffer,length);
+            return StateSettings.decode(config).port;
+        }catch(java.io.IOException|RuntimeException e) {
+            return null;
+        }finally{Crypto.wipe(buffer);if(config!=null)Crypto.wipe(config);}
+    }
+    /**
      * ポートを引く。ほかのグループの枠が使う値に当たったら引き直す（04 §8.4・9 章の決定 c）。
      * <p>
      * Draws a port. If it hits a value used by another group's slot, it is drawn again (04 §8.4, chapter 9 decision c).
