@@ -483,6 +483,30 @@ public class VersionSixStorageTest {
         }
     }
     /**
+     * 版 6 の復旧中（限定の口）に印が壊れたら、復旧の active で版 6 の起動前の検査と同じ印を立てて断る（DTAK-37。04 §4.5）。
+     * <p>
+     * When the marker breaks during version 6 recovery (limited endpoint), the recovery active hook sets the same flags as the version 6 startup check and refuses (DTAK-37, 04 §4.5).
+     */
+    @Test public void markerCorruptedDuringVersionSixRecoveryBlocksWithInvalidFlags()throws Exception{
+        try(var g=LanGroup.create(54321,StorageGroupTest.CLOCK,new java.security.SecureRandom())){
+            storage().save(g);assertNotNull(g.management);
+            marker.marker().active(new StopMarker.Target(g.saveSeq,2,new byte[32],new byte[32],StopMarker.RECEIVED));
+            try(var loaded=storage().load(StorageGroupTest.CLOCK)){
+                assertNotNull(loaded.management);assertNotNull(loaded.recoveryRequirement);
+                assertTrue(loaded.storageBlocked);assertFalse(loaded.invalidStopMarker);
+                marker.bytes[0]^=1;marker.bytes[StopMarker.SLOT_BYTES]^=1;
+                assertEquals(StopMarker.Status.INVALID,marker.marker().inspect().status());
+                byte[] invalid=marker.bytes.clone(),state=f.state.value.clone(),settings=f.settings.value.clone();int writes=marker.writes;
+                var body=AdminRecords.list(AdminRecords.Kind.REVOCATIONS,g.groupId,2,StorageGroupTest.NOW,List.of(),g.administratorSecret);
+                var recovery=request(loaded,body,true);var hooks=storage().persistenceHooks(loaded);
+                assertThrows(RuntimeException.class,()->hooks.active(recovery));
+                assertTrue(loaded.storageBlocked);assertTrue(loaded.invalidStopMarker);
+                assertEquals(writes,marker.writes);assertArrayEquals(invalid,marker.bytes);
+                assertArrayEquals(state,f.state.value);assertArrayEquals(settings,f.settings.value);
+            }
+        }
+    }
+    /**
      * 確保の I/O の失敗は印の破損ではない。INVALID の印は立てない（04 §4.5）。
      * <p>
      * An allocation I/O failure is not marker corruption, so the INVALID flags stay unset (04 §4.5).

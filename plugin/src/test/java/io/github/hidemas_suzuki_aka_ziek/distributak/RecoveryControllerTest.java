@@ -140,6 +140,58 @@ public class RecoveryControllerTest {
             assertArrayEquals(state,disks[1].state.value);assertArrayEquals(settings,disks[1].settings.value);assertFalse(disks[1].erased);
         }
     }
+    /**
+     * 版 6 の復旧中（限定の口）に印が壊れたら、復旧の保存で INVALID の固定文を出し、限定の口を閉じる（DTAK-37。04 §4.5）。
+     * <p>
+     * When the marker breaks during version 6 recovery (limited endpoint), the recovery save shows the INVALID fixed text and closes the limited endpoint (DTAK-37, 04 §4.5).
+     */
+    @Test public void markerCorruptedDuringVersionSixRecoveryShowsInvalidTextAndClosesEndpoint()throws Exception{
+        var disks=LanProofRenewalTest.legacyPair();
+        try(var a=disks[0].load(LanControllerHarness.CLOCK);var m=disks[1].load(LanControllerHarness.CLOCK)){
+            var body=AdminRecords.list(AdminRecords.Kind.REVOCATIONS,a.groupId,1,LanControllerHarness.CLOCK.millis(),List.of(StoredUpdatesTest.key(81)),a.administratorSecret);
+            a.state.acceptRevocations(body);disks[0].save(a);
+            // 加入者を版 6 で保存し、止める印を書く。
+            // Save the member at version 6 and write a stop marker.
+            disks[1].enableSix();disks[1].save(m);
+            disks[1].stopMarker.marker().active(new StopMarker.Target(m.saveSeq,1,new byte[32],new byte[32],StopMarker.RECEIVED));
+        }
+        assertEquals(6,java.nio.ByteBuffer.wrap(disks[1].envelope.open(disks[1].state.value)).getInt());
+        try(var m=new LanControllerHarness(disks[1])){
+            var endpoint=m.endpoint();assertNotNull(endpoint);
+            assertNotNull(LanBehaviourWiringTest.group(m).management);assertNotNull(LanBehaviourWiringTest.group(m).recoveryRequirement);
+            assertNull(LanControllerHarness.field(m.controller,"sync"));
+            // 限定の口を開いたあと、復旧の保存の前に印を壊す。
+            // Break the marker after the limited endpoint opened and before the recovery save.
+            disks[1].stopMarker.bytes[0]^=1;disks[1].stopMarker.bytes[StopMarker.SLOT_BYTES]^=1;
+            assertEquals(StopMarker.Status.INVALID,disks[1].stopMarker.marker().inspect().status());
+            byte[] invalid=disks[1].stopMarker.bytes.clone(),state=disks[1].state.value.clone(),settings=disks[1].settings.value.clone();
+            int writes=disks[1].stopMarker.writes;
+            try(var a=new LanControllerHarness(disks[0])){
+                long deadline=System.nanoTime()+5_000_000_000L;
+                while(true){
+                    var c=(CorePersistenceCoordinator)LanControllerHarness.field(m.controller,"persistence");
+                    if(m.endpoint()==null&&(c==null||c.state()!=CorePersistenceCoordinator.State.RECOVERING_REVOCATIONS))break;
+                    if(System.nanoTime()>deadline)fail("recovery did not stop; state="+(c==null?"none":c.state()));
+                    // 握手の再送も注入した時計で進める。
+                    // Advance handshake retries with the injected clock.
+                    a.offset.addAndGet(100_000_000L);m.offset.addAndGet(100_000_000L);
+                    a.tick();m.tick();Thread.sleep(5);
+                }
+            }
+            m.tick();
+            assertNull(m.endpoint());assertNotEquals(UdpEndpoint.CloseReason.RUNNING,endpoint.closeReason());
+            assertNull(LanControllerHarness.field(m.controller,"sync"));
+            assertNull(LanControllerHarness.field(m.controller,"dht"));
+            assertTrue(m.ui.last.text,m.ui.last.text.contains("保存した停止の記録を確かめられません。通信を止めています"));
+            assertFalse(m.ui.last.operationsReady);
+            int opens=m.link.opens;
+            m.offset.addAndGet(300_000_000_000L);m.tick();m.tick();
+            assertNull(m.endpoint());assertEquals(opens,m.link.opens);
+            assertTrue(m.ui.last.text.contains("保存した停止の記録を確かめられません。通信を止めています"));
+            assertEquals(writes,disks[1].stopMarker.writes);assertArrayEquals(invalid,disks[1].stopMarker.bytes);
+            assertArrayEquals(state,disks[1].state.value);assertArrayEquals(settings,disks[1].settings.value);assertFalse(disks[1].erased);
+        }
+    }
     @Test public void recoveryCompletionDiscardsQueuedInputBeforeStartingNormalSynchronization()throws Exception {
         try(var h=new LanControllerHarness()){
             h.create();

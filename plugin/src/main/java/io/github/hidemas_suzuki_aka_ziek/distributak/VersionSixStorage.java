@@ -317,9 +317,11 @@ final class VersionSixStorage {
                     var existing=marker.inspect();
                     if(!request.recovery()&&(group.storageBlocked||existing.status()==StopMarker.Status.ACTIVE))
                         throw new IOException("停止の要件を保持します");
-                    // 旧形式の復旧（限定の口）は prepareNetwork を通らないので、ここで起動前の検査と同じ条件で印を調べる（DTAK-29。04 §4.5）。
-                    // Legacy recovery (limited endpoint) skips prepareNetwork, so inspect the marker here under the same condition as the startup check (DTAK-29, 04 §4.5).
-                    if(request.recovery()&&group.management==null&&legacyMarkerBroken(group)){
+                    // 復旧（限定の口）は prepareNetwork を通らないので、ここで起動前の検査と同じ条件で印を調べる。
+                    // 旧形式は初期確保の途中を除いた INVALID（DTAK-29）、版 6 は inspect と同じく INVALID なら止める（DTAK-37。04 §4.5）。
+                    // Recovery (limited endpoint) skips prepareNetwork, so inspect the marker here under the same condition as the startup check.
+                    // Legacy stops on INVALID except an interrupted initial allocation (DTAK-29); version 6 stops on INVALID like inspect (DTAK-37, 04 §4.5).
+                    if(request.recovery()&&(group.management==null?legacyMarkerBroken(group):existing.status()==StopMarker.Status.INVALID)){
                         group.storageBlocked=true;group.invalidStopMarker=true;throw new IOException("停止の印を確認できません");
                     }
                     // 旧形式では領域だけを確保し、管理保存より先に新候補の active を書く。
