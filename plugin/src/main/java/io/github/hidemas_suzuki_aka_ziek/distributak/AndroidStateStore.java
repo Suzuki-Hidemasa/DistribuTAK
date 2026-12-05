@@ -151,8 +151,16 @@ final class AndroidStateStore implements LanRuntime.Storage {
      * <p>
      * Erases the first group as today (keeping the erased marker). Only the first directory and alias are removed.
      */
-    static AndroidStateStore erase(Context host,Runnable stop,Runnable wipe)throws Exception {
-        GroupSlot first=GroupSlot.of(root(host),0);
+    static AndroidStateStore erase(Context host,Runnable stop,Runnable wipe)throws Exception {return erase(host,GroupSlot.of(root(host),0),stop,wipe);}
+    /**
+     * 渡された 1 つ目の枠を今のとおり消去する。2 つ目からの枠は外す手順（removeGroup）で消すので、ここでは断る。
+     * <p>
+     * Erases the given first slot as today. A second or later slot is removed with the removal steps (removeGroup), so it is refused here.
+     * @throws SecurityException 1 つ目の枠でないとき・保存先と別名の組が違うとき。When it is not the first slot, or the directory and alias do not match.
+     */
+    static AndroidStateStore erase(Context host,GroupSlot slot,Runnable stop,Runnable wipe)throws Exception {
+        if(slot.index!=0)throw new SecurityException("1 つ目のグループの枠ではありません");
+        GroupSlot first=GroupSlot.verify(root(host),0,slot.directory,slot.alias);
         directory(first);
         StoreRecovery.erase(eraseTarget(first,stop,wipe));return new AndroidStateStore(host,first);
     }

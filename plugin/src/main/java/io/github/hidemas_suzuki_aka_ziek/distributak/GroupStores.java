@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package io.github.hidemas_suzuki_aka_ziek.distributak;
+
+import java.util.Objects;
+
+/**
+ * 1 つの LanController が使う保存の口を、1 つのグループの枠に結ぶ（04 §8.4）。
+ * 開くのはその枠だけ。消去は 1 つ目の枠だけを今のとおりに行い、2 つ目からの枠の消去（枠ごと外す。9 章の 35）は、
+ * LanController の止め方を作るまで断る。Android に依らないので PC で試す。
+ * <p>
+ * Binds the store interface used by one LanController to one group slot (04 §8.4).
+ * Only that slot is opened. Erasing is done as today only for the first slot; erasing a second or later slot (removing the whole slot, chapter 9 item 35)
+ * is refused until LanController's teardown is built. It does not depend on Android, so it is tested on a PC.
+ */
+final class GroupStores implements LanRuntime.Stores {
+    /**
+     * 枠の保存を開く口。
+     * <p>
+     * Opens the store of a slot.
+     */
+    interface Opener { LanRuntime.Storage open(GroupSlot slot)throws Exception; }
+    /**
+     * 1 つ目の枠を今のとおり消去し（消去済みの印を残す）、開き直した保存を返す口。
+     * <p>
+     * Erases the first slot as today (keeping the erased marker) and returns the reopened store.
+     */
+    interface FirstEraser { LanRuntime.Storage erase(GroupSlot slot,Runnable stop,Runnable wipe)throws Exception; }
+
+    final GroupSlot slot;
+    private final Opener opener;
+    private final FirstEraser eraser;
+
+    /**
+     * 枠と口から作る。
+     * <p>
+     * Builds from a slot and the handlers.
+     * @param slot 結ぶ枠。The slot to bind.
+     * @param opener 枠の保存を開く口。Opens the store of a slot.
+     * @param eraser 1 つ目の枠を消去する口。Erases the first slot.
+     */
+    GroupStores(GroupSlot slot,Opener opener,FirstEraser eraser) {
+        this.slot=Objects.requireNonNull(slot);this.opener=Objects.requireNonNull(opener);this.eraser=Objects.requireNonNull(eraser);
+    }
+
+    @Override public LanRuntime.Storage open()throws Exception {return opener.open(slot);}
+
+    /**
+     * 1 つ目の枠なら今のとおり消去する。2 つ目からの枠では何もせずに断る（1 つ目を巻き込まない）。
+     * <p>
+     * Erases as today for the first slot. For a second or later slot it refuses without doing anything (the first slot is not affected).
+     * @throws UnsupportedOperationException 2 つ目からの枠のとき。For a second or later slot.
+     */
+    @Override public LanRuntime.Storage erase(Runnable stop,Runnable wipe)throws Exception {
+        if(slot.index!=0){throw new UnsupportedOperationException("2 つ目からのグループの消去はまだ使えません");}
+        return eraser.erase(slot,stop,wipe);
+    }
+}
