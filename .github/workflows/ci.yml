@@ -42,6 +42,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      # Gradle の依存を保存して取り直しを減らす（Maven の 429 で落ちるのを避ける）。
+      # Cache Gradle dependencies to avoid re-downloading (avoids failures on Maven's 429).
+      - uses: actions/cache@v4
+        with:
+          path: |
+            out/distributak/.gradle-home/caches
+            out/distributak/.gradle-home/wrapper
+          key: gradle-${{ runner.os }}-${{ github.job }}-${{ hashFiles('core/build.gradle', 'core/settings.gradle', 'core/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ github.job }}-
       - name: 核の試験 / Core tests
         run: core/build.sh clean test
       - name: 試験レポート / Test report
@@ -67,6 +77,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      # Gradle の依存を保存して取り直しを減らす（Maven の 429 で落ちるのを避ける）。
+      # Cache Gradle dependencies to avoid re-downloading (avoids failures on Maven's 429).
+      - uses: actions/cache@v4
+        with:
+          path: |
+            out/distributak/.gradle-home/caches
+            out/distributak/.gradle-home/wrapper
+          key: gradle-${{ runner.os }}-${{ github.job }}-${{ hashFiles('core/build.gradle', 'core/settings.gradle', 'core/gradle/wrapper/gradle-wrapper.properties', 'plugin/lint-core.sh') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ github.job }}-
       - name: Android SDK platform 36 を用意する / Ensure Android SDK platform 36
         run: |
           export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
