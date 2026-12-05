@@ -174,6 +174,10 @@ final class LanControllerHarness implements AutoCloseable {
             beforeReserve.run();reserves++;var storage=groupStorage();state.fail=failReserve||failSave;return storage.reserveDhtVersion(group);
         }
         public void setPort(int value,LanGroup group)throws Exception{if(group!=null){group.port=value;save(group);}port=value;}
+        // もう片方のグループのポートの代わり（04 §8.4・9 章の決定 B）。
+        // Stands in for the other group's port (04 §8.4, chapter 9 decision B).
+        final Set<Integer> takenPorts=ConcurrentHashMap.newKeySet();
+        public boolean portTaken(int value){return takenPorts.contains(value);}
     }
     private static final Map<Integer,MemoryIo> ROUTES=new ConcurrentHashMap<>();
     static final class MemoryIo implements UdpEndpoint.DatagramIo {

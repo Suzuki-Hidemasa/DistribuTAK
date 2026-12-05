@@ -84,6 +84,8 @@ final class LanRuntime {
             throw new UnsupportedOperationException("DHT の版の保存の口がありません");
         }
         void setPort(int port,LanGroup group)throws Exception;
+        /** もう片方のグループの枠がこのポートを使っているか（04 §8.4・9 章の 39 c）。既定は false。 Whether the other group's slot uses this port (04 §8.4, chapter 9 item 39 c). False by default. */
+        default boolean portTaken(int port)throws Exception{return false;}
     }
     interface Stores {
         Storage open()throws Exception;

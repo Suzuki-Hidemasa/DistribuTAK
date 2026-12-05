@@ -17,9 +17,11 @@ final class AndroidLanRuntime {
         return create(context,ui,loaderCheck,map,GroupSlot.of(context.getApplicationContext().getNoBackupFilesDir(),0));
     }
     /**
-     * 1 つのグループの枠に結んだ制御を作る。保存はその枠だけを開く（04 §8.4）。いまは 1 つ目の枠だけで呼ぶ。
+     * 1 つのグループの枠に結んだ制御を作る。保存はその枠だけを開く（04 §8.4）。
+     * 製品ではまだ 1 つ目の枠だけで呼ぶ（2 つ目の画面と LanGroups の組み込みは段 4）。
      * <p>
-     * Builds a controller bound to one group slot. Only that slot's store is opened (04 §8.4). For now it is called only with the first slot.
+     * Builds a controller bound to one group slot. Only that slot's store is opened (04 §8.4).
+     * The product still calls it only with the first slot (the second group's screen and wiring LanGroups in are stage 4).
      */
     static LanController create(Context context,LanController.Ui ui,Runnable loaderCheck,MapView map,GroupSlot slot){
         Context host=context.getApplicationContext();Handler main=new Handler(Looper.getMainLooper());

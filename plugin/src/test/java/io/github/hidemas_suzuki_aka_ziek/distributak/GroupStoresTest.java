@@ -53,8 +53,8 @@ public class GroupStoresTest {
         Calls calls=new Calls();
         GroupStores stores=new GroupStores(GroupSlot.of(ROOT,1),calls.opener,calls.eraser);
         List<String> steps=new ArrayList<>();
-        // 2 つ目の消去（枠ごと外す。9 章の 35）は、LanController の止め方が決まるまで断る。1 つ目を消してはならない。
-        // Erasing the second slot (removing the whole slot, chapter 9 item 35) is refused until LanController's teardown is decided. The first slot must not be erased.
+        // 2 つ目の消去（枠ごと外す。9 章の 35）は LanGroups.remove が行うので、ここでは断る。1 つ目を消してはならない。
+        // Erasing the second slot (removing the whole slot, chapter 9 item 35) is done by LanGroups.remove, so it is refused here. The first slot must not be erased.
         UnsupportedOperationException error=assertThrows(UnsupportedOperationException.class,
                 ()->stores.erase(()->steps.add("stop"),()->steps.add("wipe")));
         assertTrue(calls.log.isEmpty());

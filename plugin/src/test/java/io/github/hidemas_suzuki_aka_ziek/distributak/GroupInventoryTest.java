@@ -434,4 +434,79 @@ public class GroupInventoryTest {
         assertTrue(disk.aliases.contains(first.alias));
         assertFalse(new File(root.toFile(),GroupInventory.FILE).exists());
     }
+
+    @Test public void resetRemovesABrokenSecondGroupAndKeepsTheFirstAtEveryStep()throws Exception {
+        // 目録が壊れたとき、利用者が 2 つ目の消去を押すと、2 つ目の枠だけを消して目録を 1 つ目だけに書き直す（9 章の 38）。
+        // When the inventory is broken and the user presses erase for the second group, only the second slot is deleted and the inventory is rewritten to the first only (chapter 9 item 38).
+        for(int at=0;;at++) {
+            tearDown();setUp();
+            GroupSlot first=populate(0);
+            GroupSlot second=populate(1);
+            Files.write(root.resolve(GroupInventory.FILE),new byte[]{1,2,3});
+            var before=snapshot(first);
+            disk.step=0;disk.crash=at;
+            boolean stopped;
+            try{inventory.reset(disk,disk,file->{});stopped=false;}
+            catch(AssertionError e){stopped=true;}
+            disk.crash=-1;
+            // 止まったら、利用者がもう一度押して消し終える。
+            // If stopped, the user presses it again to finish.
+            if(stopped)inventory.reset(disk,disk,file->{});
+            assertGone(second);
+            assertSameFiles(before,snapshot(first));
+            assertTrue(disk.aliases.contains(first.alias));
+            assertEquals(Set.of(0),inventory.slots());
+            inventory.recover(disk,disk,file->{});
+            if(!stopped)break;
+            assertTrue("steps are bounded",at<64);
+        }
+    }
+
+    @Test public void resetRemovesASlotMissingFromTheInventory()throws Exception {
+        GroupSlot first=populate(0);
+        var before=snapshot(first);
+        GroupSlot stray=populate(1);
+        assertThrows(SecurityException.class,()->inventory.recover(disk,disk,file->{}));
+        inventory.reset(disk,disk,file->{});
+        assertGone(stray);
+        assertSameFiles(before,snapshot(first));
+        assertTrue(disk.aliases.contains(first.alias));
+        // 消したあとは立ち直りが通る。
+        // After the reset, recovery passes.
+        inventory.recover(disk,disk,file->{});
+        assertEquals(Set.of(0),inventory.slots());
+    }
+
+    @Test public void resetRefusesALinkedSlotAndASlotBeyondTheLimitWithoutDeleting()throws Exception {
+        GroupSlot first=populate(0);
+        var before=snapshot(first);
+        GroupSlot second=GroupSlot.of(root.toFile(),1);
+        link(second.directory.toPath(),Paths.get("distributak"));
+        disk.aliases.add(second.alias);
+        Files.write(root.resolve(GroupInventory.FILE),new byte[]{1,2,3});
+        assertThrows(SecurityException.class,()->inventory.reset(disk,disk,file->{}));
+        assertTrue(Files.isSymbolicLink(second.directory.toPath()));
+        assertTrue(disk.aliases.contains(second.alias));
+        Files.delete(second.directory.toPath());
+        // 上限の外の枠（新しい版の名残など）は、何も消さずに断る。
+        // A slot beyond the limit (such as one left by a newer version) is refused without deleting anything.
+        Path beyond=root.resolve("distributak-slot"+GroupSlot.MAX_GROUPS);
+        Files.createDirectories(beyond);
+        Files.write(beyond.resolve("state.bin"),new byte[]{9});
+        assertThrows(SecurityException.class,()->inventory.reset(disk,disk,file->{}));
+        assertTrue(Files.exists(beyond.resolve("state.bin")));
+        assertTrue(disk.aliases.contains(second.alias));
+        assertArrayEquals(new byte[]{1,2,3},Files.readAllBytes(root.resolve(GroupInventory.FILE)));
+        assertSameFiles(before,snapshot(first));
+        assertTrue(disk.aliases.contains(first.alias));
+    }
+
+    @Test public void resetWithoutASecondGroupLeavesTheFirstAsItIs()throws Exception {
+        GroupSlot first=populate(0);
+        var before=snapshot(first);
+        inventory.reset(disk,disk,file->{});
+        assertSameFiles(before,snapshot(first));
+        assertTrue(disk.aliases.contains(first.alias));
+        assertEquals(Set.of(0),inventory.slots());
+    }
 }

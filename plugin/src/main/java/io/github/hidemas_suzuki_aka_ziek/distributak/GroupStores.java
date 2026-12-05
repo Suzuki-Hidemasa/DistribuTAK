@@ -5,12 +5,12 @@ import java.util.Objects;
 
 /**
  * 1 つの LanController が使う保存の口を、1 つのグループの枠に結ぶ（04 §8.4）。
- * 開くのはその枠だけ。消去は 1 つ目の枠だけを今のとおりに行い、2 つ目からの枠の消去（枠ごと外す。9 章の 35）は、
- * LanController の止め方を作るまで断る。Android に依らないので PC で試す。
+ * 開くのはその枠だけ。消去は 1 つ目の枠だけを今のとおりに行う。2 つ目からの枠の消去（枠ごと外す。9 章の 35）は、
+ * LanGroups.remove がその制御を止めたあとで行うので、ここでは断る。Android に依らないので PC で試す。
  * <p>
  * Binds the store interface used by one LanController to one group slot (04 §8.4).
- * Only that slot is opened. Erasing is done as today only for the first slot; erasing a second or later slot (removing the whole slot, chapter 9 item 35)
- * is refused until LanController's teardown is built. It does not depend on Android, so it is tested on a PC.
+ * Only that slot is opened. Erasing is done as today only for the first slot. Erasing a second or later slot (removing the whole slot, chapter 9 item 35)
+ * is done by LanGroups.remove after stopping that controller, so it is refused here. It does not depend on Android, so it is tested on a PC.
  */
 final class GroupStores implements LanRuntime.Stores {
     /**
