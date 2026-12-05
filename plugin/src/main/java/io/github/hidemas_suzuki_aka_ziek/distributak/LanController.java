@@ -993,7 +993,11 @@ final class LanController implements AutoCloseable {
             message=PEER_STARTED;log("LAN_PEER_QR_STARTED");
         }finally{Crypto.wipe(id);Crypto.wipe(groupId);Crypto.wipe(address);Crypto.wipe(identity);Crypto.wipe(handshake);}
     });}
-    /** QR で始めた握手の結果を一度だけ文に出す。DHT が変わったら黙って忘れる。 / Shows the result of a QR-started handshake once; forgets it silently if the DHT changed. */
+    /**
+     * QR で始めた握手の結果を一度だけ文に出す。DHT が変わったら黙って忘れる。
+     * <p>
+     * Shows the result of a QR-started handshake once; forgets it silently if the DHT changed.
+     */
     private void pollPeerContact(){
         if(peerTarget==null)return;
         if(endpoint==null||dht==null||dht!=peerDht){forgetPeerTarget();return;}

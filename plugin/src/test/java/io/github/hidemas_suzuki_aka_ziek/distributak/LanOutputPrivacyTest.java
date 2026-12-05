@@ -5,6 +5,7 @@ import java.util.List;
 import org.junit.Test;
 import static org.junit.Assert.*;
 import io.github.hidemas_suzuki_aka_ziek.distributak.core.Crypto;
+import io.github.hidemas_suzuki_aka_ziek.distributak.core.PeerContact;
 
 public class LanOutputPrivacyTest {
     @Test public void createdAndRestoredScreenExcludeGroupAndLocalIdentifiers()throws Exception{
@@ -46,6 +47,41 @@ public class LanOutputPrivacyTest {
                     String prefix="LAN_TEST_RX count="+count;
                     String entry=receiver.logs.stream().filter(text->text.startsWith(prefix)).findFirst().orElseThrow();
                     assertTrue("receive log must contain only its kind and count",entry.matches("LAN_TEST_RX count=[0-9]+"));
+                }
+            }
+        }
+    }
+
+    /**
+     * メンバーを探す QR の道（出す・断る・始める・つながる・つながらない）の記録と画面の文に、識別子・鍵・番地が出ない。
+     * <p>
+     * The logs and screen texts of the peer discovery QR paths (show, refuse, start, connect, fail) contain no identifiers, keys or addresses.
+     */
+    @Test public void peerQrPathsExcludeIdentifiersKeysAndAddresses()throws Exception{
+        try(var t=new PeerQrTest.Trio()){
+            var real=PeerQrTest.shown(t.c);
+            byte[] otherGroup=real.groupId().clone();otherGroup[0]^=1;
+            t.m.controller.findPeer(new PeerContact(real.address(),real.udpPort(),real.handshakePublicKey(),real.identityPublicKey(),otherGroup),t.m.controller.ticket());t.m.drain();
+            assertTrue(t.m.ui.last.text.contains(LanController.PEER_REFUSED));
+            // 返事のない番地の別の身元（核の未確認の項目が c の番号に残らないように）。
+            // Another identity at an address with no reply (so that no unconfirmed core entry stays for c's id).
+            var forged=new PeerContact(PeerQrTest.unused(t),real.udpPort(),Crypto.x25519Public(PeerQrTest.random32()),Crypto.ed25519Public(PeerQrTest.random32()),real.groupId());
+            t.m.controller.findPeer(forged,t.m.controller.ticket());t.m.drain();
+            PeerQrTest.runOut(t);
+            t.m.controller.findPeer(PeerQrTest.shown(t.c),t.m.controller.ticket());t.m.drain();
+            LanControllerHarness.until(()->t.m.ui.statusTexts.stream().anyMatch(text->text.contains(LanController.PEER_CONNECTED)),t.a,t.m,t.c);
+            for(var h:List.of(t.m,t.c)){
+                for(var source:List.of(t.a,t.m,t.c)){
+                    var g=LanBehaviourWiringTest.group(source);
+                    for(var recorded:List.of(h.logs,h.ui.statusTexts)){
+                        inspect(recorded,g.id(),"peer QR id");inspect(recorded,g.groupId,"peer QR group");
+                        inspect(recorded,Crypto.x25519Public(g.handshakeSecret),"peer QR handshake key");
+                        inspect(recorded,Crypto.ed25519Public(g.identitySecret),"peer QR identity key");
+                        for(String text:recorded){
+                            assertFalse("peer QR address",text.contains(source.link.address().getHostAddress()));
+                            assertFalse("peer QR port",text.contains(Integer.toString(source.disk.port())));
+                        }
+                    }
                 }
             }
         }

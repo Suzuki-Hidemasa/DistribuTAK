@@ -78,9 +78,17 @@ public class LanDhtWiringTest {
         final List<byte[]> released=new ArrayList<>();
         @Override public boolean release(byte[] id){released.add(id.clone());return true;}
         int started;
+        // 始めた宛先と、始めるときに投げる例外（メンバーを探す QR の試験用）。
+        // The targets started and an exception to throw on start (for the peer discovery QR tests).
+        final List<InetSocketAddress> startedTo=new ArrayList<>();
+        RuntimeException startFailure;
         @Override public void start(byte[] node,byte[] handshakeKey,InetSocketAddress address){
             // 相手がいないので、始めた回数だけ数える
             started++;
+            startedTo.add(address);
+            if(startFailure!=null) {
+                throw startFailure;
+            }
         }
         @Override public long nextGeneration(){
             generations++;
@@ -1142,5 +1150,120 @@ public class LanDhtWiringTest {
             assertTrue(dht.allowsReply(at(inside,50000)));
             assertFalse(dht.allowsReply(at(outside,50000)));
         }
+    }
+
+    // ---- メンバーを探す QR（04 §5.2）----
+    /** 試験用の番号と握手の鍵（seed から作る）。 / An id and a handshake key for tests (made from a seed). */
+    private static byte[][] qrPeer(int seed) {
+        byte[] secret=new byte[32];
+        java.util.Arrays.fill(secret,(byte)seed);
+        return new byte[][]{DhtId.fromIdentityPublicKey(Crypto.ed25519Public(secret)).bytes(),Crypto.x25519Public(secret)};
+    }
+
+    /** QR の偽の番地か握手の鍵を持つか。 / Whether it carries the fake address or handshake key of the QR code. */
+    private static boolean fake(DhtWire.NodeContact c,byte[] address,byte[] key) {
+        return c!=null&&(java.util.Arrays.equals(c.ipv4(),address)||java.util.Arrays.equals(c.handshakeKey(),key));
+    }
+
+    @Test public void qrValuesAreNotServedInNodesOrDirectory() throws Exception {
+        Rig rig=new Rig(LanDht.JITTER_MILLIS);
+        AuthenticatedPeer peer=realPeer();
+        rig.pair(peer);
+        rig.step(1);
+        answerProbes(rig);
+        assertTrue(rig.dht.dispatcherForTest().peers().isYes(peer.id()));
+        assertTrue(rig.dht.nodeForTest().routing().contains(peer.id()));
+        // 実在のメンバー（経路表にいる）の身元に、偽の番地と握手の鍵を付けた QR。
+        // A QR code with a real member's identity (in the routing table) and a fake address and handshake key.
+        byte[] address={(byte)192,0,2,(byte)200};
+        byte[] key=qrPeer(77)[1];
+        assertEquals(LanDht.ContactStart.STARTED,rig.dht.startContact(peer.id().bytes(),key,address,50000));
+        for(int t=2;t<=45;t++) {
+            rig.step(t);
+        }
+        assertFalse("経路表の相手の引きに QR の偽の値を返さない",fake(rig.dht.directoryForTest(peer.id()),address,key));
+        int before=rig.wire.sent.size();
+        assertTrue(rig.deliver(DhtWire.findNode(rig.group,new byte[16],peer.id(),0)));
+        for(int i=before;i<rig.wire.sent.size();i++) {
+            DhtWire.Message m=DhtWire.parse(rig.wire.sent.get(i));
+            if(m.op()==DhtWire.Op.NODES) {
+                for(DhtWire.NodeContact c:m.contacts()) {
+                    assertFalse("NODES に QR の偽の値を載せない",fake(c,address,key));
+                }
+            }
+        }
+    }
+
+    @Test public void refusedQrStartIsNotRemembered() {
+        Rig rig=new Rig(LanDht.JITTER_MILLIS);
+        byte[][] x=qrPeer(21);
+        byte[] address={(byte)192,0,2,(byte)201};
+        rig.wire.startFailure=new SecurityException("refused");
+        assertEquals(LanDht.ContactStart.REFUSED,rig.dht.startContact(x[0],x[1],address,50000));
+        assertNull(rig.dht.directoryForTest(new DhtId(x[0])));
+        assertFalse(rig.dht.contactPending(x[0]));
+        // ほかの例外で止まったときも覚えない。
+        // Nothing is remembered when it stops with another exception either.
+        rig.wire.startFailure=new IllegalStateException("busy");
+        assertEquals(LanDht.ContactStart.UNAVAILABLE,rig.dht.startContact(x[0],x[1],address,50000));
+        assertNull(rig.dht.directoryForTest(new DhtId(x[0])));
+        // 送れたあと、つながらずにあきらめたときも覚えない。
+        // Nothing is remembered after it was sent and given up without a connection.
+        rig.wire.startFailure=null;
+        rig.at(0);
+        assertEquals(LanDht.ContactStart.STARTED,rig.dht.startContact(x[0],x[1],address,50000));
+        assertNull(rig.dht.directoryForTest(new DhtId(x[0])));
+        for(int t=1;t<=40;t++) {
+            rig.step(t);
+        }
+        assertNull(rig.dht.directoryForTest(new DhtId(x[0])));
+    }
+
+    @Test public void unansweredQrPeerGetsFirstMessagesAtZeroTenTwentyOnly() {
+        Rig rig=new Rig(LanDht.JITTER_MILLIS);
+        byte[][] x=qrPeer(22);
+        byte[] address={(byte)192,0,2,(byte)202};
+        rig.at(0);
+        assertEquals(LanDht.ContactStart.STARTED,rig.dht.startContact(x[0],x[1],address,50000));
+        List<Integer> at=new ArrayList<>();
+        at.add(0);
+        for(int t=1;t<=60;t++) {
+            int before=rig.wire.started;
+            rig.step(t);
+            if(rig.wire.started>before) {
+                at.add(t);
+            }
+            if(t<30) {
+                assertTrue(rig.dht.contactPending(x[0]));
+            }
+        }
+        assertEquals(List.of(0,10,20),at);
+        assertFalse("30 秒であきらめる",rig.dht.contactPending(x[0]));
+        assertEquals(0,rig.dht.volatileCount());
+    }
+
+    @Test public void qrContactsAreCappedAtMaxContacts() {
+        Rig rig=new Rig(LanDht.JITTER_MILLIS);
+        for(int i=0;i<LanDht.MAX_CONTACTS;i++) {
+            byte[][] x=qrPeer(30+i);
+            assertEquals(LanDht.ContactStart.STARTED,rig.dht.startContact(x[0],x[1],new byte[]{(byte)192,0,2,(byte)(100+i)},50000));
+        }
+        byte[][] over=qrPeer(60);
+        int before=rig.wire.started;
+        assertEquals(LanDht.ContactStart.UNAVAILABLE,rig.dht.startContact(over[0],over[1],new byte[]{(byte)192,0,2,(byte)150},50000));
+        assertEquals("上限を超えた相手には送らない",before,rig.wire.started);
+    }
+
+    @Test public void qrPortOutsidePluginRangeIsRefusedWithoutSending() {
+        Rig rig=new Rig(LanDht.JITTER_MILLIS);
+        byte[][] x=qrPeer(23);
+        byte[] address={(byte)192,0,2,(byte)203};
+        for(int port:new int[]{0,1,53,1024,49151,65536}) {
+            assertEquals(LanDht.ContactStart.REFUSED,rig.dht.startContact(x[0],x[1],address,port));
+        }
+        assertEquals("範囲の外には送らない",0,rig.wire.started);
+        assertEquals(LanDht.ContactStart.STARTED,rig.dht.startContact(x[0],x[1],address,65535));
+        byte[][] y=qrPeer(24);
+        assertEquals(LanDht.ContactStart.STARTED,rig.dht.startContact(y[0],y[1],new byte[]{(byte)192,0,2,(byte)204},49152));
     }
 }

@@ -200,6 +200,11 @@ final class LanControllerHarness implements AutoCloseable {
     }
     final class Link implements LanRuntime.Link {
         final String id;final Inet4Address address;int opens,failOpens;Runnable beforeOpen=()->{},afterIoClose=()->{};UdpEndpoint.DatagramIo lastIo;final AtomicInteger received=new AtomicInteger();
+        // 送った宛先（メンバーを探す QR の「何も送らない」を、送った側で数えるため）。
+        // The targets sent to (to count "sends nothing" for the peer discovery QR code on the sending side).
+        final List<InetSocketAddress> sentTo=new CopyOnWriteArrayList<>();
+        // その宛先へ送った数。 / How many times it sent to the target.
+        long sends(InetSocketAddress target){return sentTo.stream().filter(target::equals).count();}
         Link(String id,Inet4Address address){this.id=id;this.address=address;}
         public Inet4Address address(){return address;}
         int prefix=24;
@@ -210,7 +215,7 @@ final class LanControllerHarness implements AutoCloseable {
             opens++;beforeOpen.run();if(failOpens>0){failOpens--;throw new java.io.IOException("test open failure");}
             if(!realUdp){var io=new MemoryIo(port,address,received);return lastIo=new UdpEndpoint.DatagramIo(){
                 public UdpEndpoint.Datagram receive()throws java.io.IOException{return io.receive();}
-                public void send(byte[] wire,InetSocketAddress target)throws java.io.IOException{io.send(wire,target);}
+                public void send(byte[] wire,InetSocketAddress target)throws java.io.IOException{sentTo.add(target);io.send(wire,target);}
                 public void close(){io.close();afterIoClose.run();}
             };}
             DatagramSocket socket=new DatagramSocket(new InetSocketAddress("127.0.0.1",port));
@@ -222,6 +227,7 @@ final class LanControllerHarness implements AutoCloseable {
                     return new UdpEndpoint.Datagram(packet.wire(),new InetSocketAddress(source,packet.source().getPort()));
                 }
                 public void send(byte[] wire,InetSocketAddress target)throws java.io.IOException {
+                    sentTo.add(target);
                     // 試験のパケットは例外なく127.0.0.1にだけ送る。
                     io.send(wire,new InetSocketAddress(InetAddress.getByName("127.0.0.1"),target.getPort()));
                 }

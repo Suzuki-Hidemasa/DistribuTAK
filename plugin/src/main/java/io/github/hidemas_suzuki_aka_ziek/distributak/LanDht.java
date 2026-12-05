@@ -188,10 +188,24 @@ final class LanDht implements DhtLink {
      */
     enum ContactStart {STARTED,REFUSED,UNAVAILABLE}
 
-    /** 同時に試す QR の相手の上限。 / The most QR peers tried at once. */
+    /**
+     * 同時に試す QR の相手の上限。
+     * <p>
+     * The most QR peers tried at once.
+     */
     static final int MAX_CONTACTS=8;
-    /** QR の相手をあきらめるまでの時間（最後の 1 通目から 10 秒）。 / Time until a QR peer is given up (10 seconds after the last first message). */
+    /**
+     * QR の相手をあきらめるまでの時間（最後の 1 通目から 10 秒）。
+     * <p>
+     * Time until a QR peer is given up (10 seconds after the last first message).
+     */
     static final long CONTACT_GIVE_UP=TRY_OFFSET[TRY_OFFSET.length-1]+10L*SECOND;
+    /**
+     * QR の相手の UDP の口の範囲。プラグインが使う範囲（LanSupport・setPort と同じ 49152〜65535）だけを受ける。
+     * <p>
+     * The range of UDP ports accepted for QR peers. Only the range the plugin uses (49152 to 65535, as in LanSupport and setPort) is accepted.
+     */
+    static final int CONTACT_PORT_MIN=49152,CONTACT_PORT_MAX=65535;
     private final Map<DhtId,ContactAttempt> contacts=new LinkedHashMap<>();
     private final Map<DhtId,DhtWire.NodeContact> known=new LinkedHashMap<>();
     private final Map<DhtId,byte[]> seen=new LinkedHashMap<>();
@@ -317,6 +331,18 @@ final class LanDht implements DhtLink {
 
     DhtNode<DiscoveryRecord> nodeForTest() {
         return node;
+    }
+
+    /**
+     * 試験用: NODES の返事が使う、相手の番地・握手の鍵の引き。
+     * <p>
+     * For tests: the lookup of a peer's address and handshake key that NODES replies use.
+     *
+     * @param id 相手の番号。The peer id.
+     * @return 番地と握手の鍵。無ければ null。The address and handshake key, or null.
+     */
+    DhtWire.NodeContact directoryForTest(DhtId id) {
+        return directory(id);
     }
 
     DiscoveryStore storeForTest() {
@@ -599,11 +625,11 @@ final class LanDht implements DhtLink {
     // ---- メンバーを探す QR（04 §5.2）----
     /**
      * メンバーを探す QR で読んだ相手へ握手を始める。番地は今の Wi-Fi の IPv4 の同じサブネットの別の端末だけ（0.0.0.0・ブロードキャスト・
-     * マルチキャスト・ループバック・自分の番地は断る）。自分・失効した相手も断る。核の発見の口（{@code startDiscovered}）を使うので、
+     * マルチキャスト・ループバック・自分の番地は断る）。UDP の口は 49152〜65535 だけ。自分・失効した相手も断る。値は連絡先の覚え（known）に入れない。核の発見の口（{@code startDiscovered}）を使うので、
      * 2 通目の証明書の身元と握手の鍵が QR の値と合わなければ、核が相手を表に入れない。新しい信頼は足さない。10 秒・20 秒のあとに 1 通目を送り直す。
      * <p>
      * Starts a handshake toward a peer read from a peer discovery QR code. The address must be another device on the same subnet of the current IPv4 Wi-Fi
-     * (0.0.0.0, broadcast, multicast, loopback and its own address are refused). Itself and revoked peers are refused too. It uses the core's discovery entry
+     * (0.0.0.0, broadcast, multicast, loopback and its own address are refused). The UDP port must be 49152 to 65535. Itself and revoked peers are refused too. The values are not put into the contact memory (known). It uses the core's discovery entry
      * ({@code startDiscovered}), so if the identity and handshake key of the certificate in the second message differ from the QR values, the core does not
      * add the peer. No new trust is added. The first message is sent again after 10 and 20 seconds.
      *
@@ -618,7 +644,8 @@ final class LanDht implements DhtLink {
             return ContactStart.UNAVAILABLE;
         }
         try {
-            if(node==null||node.length!=32||handshakeKey==null||handshakeKey.length!=32||!network.allows(ipv4,port)) {
+            if(node==null||node.length!=32||handshakeKey==null||handshakeKey.length!=32
+                    ||port<CONTACT_PORT_MIN||port>CONTACT_PORT_MAX||!network.allows(ipv4,port)) {
                 return ContactStart.REFUSED;
             }
             DhtId id=new DhtId(node);
@@ -630,7 +657,10 @@ final class LanDht implements DhtLink {
             }
             DhtWire.NodeContact contact=new DhtWire.NodeContact(id,handshakeKey,ipv4,port);
             wire.start(node.clone(),handshakeKey.clone(),new InetSocketAddress(InetAddress.getByAddress(ipv4),port));
-            remember(id,contact);
+            // QR の値は署名がないので、連絡先の覚え（known）には入れない。入れると、握手が通らなくても directory が NODES の返事でほかのメンバーへ配る。
+            // QR の相手の番地・握手の鍵は、ここ（contacts）だけに持ち、試みが終われば捨てる。
+            // The QR values are unsigned, so they are not put into the contact memory (known). If they were, directory would hand them to other members in NODES replies even when the handshake fails.
+            // The QR peer's address and handshake key are kept only here (contacts) and dropped when the attempt ends.
             byte[] stored=cfg.storedPeer.get();
             if(!(stored!=null&&Arrays.equals(stored,node))&&!volatileMine.containsKey(id)&&volatileMine.size()<LanGroup.MAX_PEERS) {
                 volatileMine.put(id,Boolean.TRUE);
