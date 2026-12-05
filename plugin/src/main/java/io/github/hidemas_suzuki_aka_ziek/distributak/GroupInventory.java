@@ -159,6 +159,31 @@ final class GroupInventory {
         }
     }
 
+    /**
+     * 目録が壊れているときや目録に無い枠があるときに、利用者が 2 つ目の消去を押したときだけ呼ぶ（9 章の 38）。
+     * 目録を読まずに、2 つ目以降の枠をすべて外す順で消し、目録を 1 つ目だけに書き直す。1 つ目のファイル・鍵には触れない。
+     * リンクの枠と上限の外の枠があれば、何も消さずに断る。途中で止まったら、もう一度呼べば消し終える。
+     * 呼ぶのは、2 つ目以降の制御が動いていないとき（LanGroups が開かなかったとき）だけ。
+     * <p>
+     * Called only when the user presses erase for the second group while the inventory is broken or a slot is missing from it (chapter 9 item 38).
+     * Without reading the inventory, it removes every second or later slot in the removal order and rewrites the inventory to the first slot only. The first slot's files and key are not touched.
+     * If a linked slot or a slot beyond the limit exists, it refuses without deleting anything. If stopped midway, calling it again finishes.
+     * Call it only while no second or later controller is running (when LanGroups did not open them).
+     * @throws SecurityException リンクの枠・上限の外の枠があるとき。When a linked slot or a slot beyond the limit exists.
+     */
+    void reset(GroupFiles.Markers markers,GroupFiles.Keys keys,StoreFiles.Delete atomicDelete)throws Exception {
+        File[] entries=root.listFiles();
+        if(entries==null)throw new IOException("保存の根を調べられません");
+        // 上限の外の枠（新しい版の名残など）は、扱い方が決まっていないので消さずに断る。
+        // A slot beyond the limit (such as one left by a newer version) is refused without deleting, because its handling is not decided.
+        for(File entry:entries){if(GroupSlot.otherIndex(entry.getName())>=GroupSlot.MAX_GROUPS)throw new SecurityException("上限の外のグループの保存があります");}
+        // 先にすべての枠のリンクを確かめてから消し始める。
+        // Check every slot for links before starting to delete.
+        for(int index=1;index<GroupSlot.MAX_GROUPS;index++)GroupSlot.of(root,index).checked();
+        for(int index=1;index<GroupSlot.MAX_GROUPS;index++)removeFiles(GroupSlot.of(root,index),markers,keys,atomicDelete,()->{},()->{});
+        blob.write(encode(Set.of(0)));
+    }
+
     private void refuseUnknown(Set<Integer> listed)throws IOException {
         File[] entries=root.listFiles();
         if(entries==null)throw new IOException("保存の根を調べられません");
@@ -169,6 +194,13 @@ final class GroupInventory {
     }
 
     private void discard(GroupSlot slot,GroupFiles.Markers markers,GroupFiles.Keys keys,StoreFiles.Delete atomicDelete,Runnable stop,Runnable wipe)throws Exception {
+        removeFiles(slot,markers,keys,atomicDelete,stop,wipe);
+        Set<Integer> listed=new TreeSet<>(slots());
+        listed.remove(slot.index);
+        blob.write(encode(listed));
+    }
+
+    private static void removeFiles(GroupSlot slot,GroupFiles.Markers markers,GroupFiles.Keys keys,StoreFiles.Delete atomicDelete,Runnable stop,Runnable wipe)throws Exception {
         // リンクの枠は、ほかの枠を消しうるので、何も消さずに断る。
         // A linked slot may delete another slot, so refuse without deleting anything.
         slot.checked();
@@ -183,9 +215,6 @@ final class GroupInventory {
             // If a dangling link remains, delete only the link itself (nothing happens otherwise).
             slot.directory.delete();
         }
-        Set<Integer> listed=new TreeSet<>(slots());
-        listed.remove(slot.index);
-        blob.write(encode(listed));
     }
 
     private static void removeTree(File directory)throws IOException {

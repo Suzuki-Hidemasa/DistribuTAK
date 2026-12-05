@@ -2169,12 +2169,25 @@ final class LanController implements AutoCloseable {
         status.peer=member&&endpoint!=null&&dhtOn;
         main.accept(()->{if(!stopped)ui.render(status);});
     }
-    @Override public synchronized void close(){
-        if(stopped)return;
+    @Override public void close(){closeThen(()->{});}
+    /**
+     * 通信を止めてグループを手放したあとで、同じ作業スレッドの最後の仕事として after を走らせ、作業スレッドを閉じる。
+     * 2 つ目からのグループを消去するときに、止まる前に保存を消さないために使う（04 §8.4）。
+     * <p>
+     * After stopping the network and releasing the group, runs after as the last task on the same worker, then closes the worker.
+     * Used when erasing a second or later group, so the store is never deleted before it stops (04 §8.4).
+     * @param after 止めたあとに走らせる仕事。The task to run after stopping.
+     * @return 閉じ始めたら true。すでに閉じていたら false（after は走らない）。True when closing started; false when already closed (after does not run).
+     */
+    synchronized boolean closeThen(Runnable after){
+        if(stopped)return false;
         stopped=true;generation.incrementAndGet();
         worker.execute(()->{
-            try{stopNetwork();}catch(RuntimeException e){log("LAN_STOPPED");}
-            finally{try{if(wifi!=null)wifi.close();}finally{releaseGroup();}}
+            try {
+                try{stopNetwork();}catch(RuntimeException e){log("LAN_STOPPED");}
+                finally{try{if(wifi!=null)wifi.close();}finally{releaseGroup();}}
+            }finally{after.run();}
         });worker.close();
+        return true;
     }
 }

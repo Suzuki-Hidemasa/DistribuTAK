@@ -77,10 +77,37 @@ final class AndroidStateStore implements LanRuntime.Storage {
                     port=StateSettings.decode(config).port;valid=true;
                 }finally{Crypto.wipe(config);}
             }catch(IOException|RuntimeException e){if(!usableState)throw e;}
-        }else if(!usableState) {port=LanSupport.port(null,new SecureRandom());writeSettings(port,false);valid=true;}
+        }else if(!usableState) {
+            // 2 つ目からの枠は、ほかの枠のポートに当たったら引き直す（04 §8.4・9 章の決定 c）。1 つ目は今のまま。
+            // A second or later slot redraws when it hits another slot's port (04 §8.4, chapter 9 decision c). The first slot is unchanged.
+            port=slot.index==0?LanSupport.port(null,new SecureRandom()):LanSupport.port(new SecureRandom(),otherPorts(host,slot));
+            writeSettings(port,false);valid=true;
+        }
         if(!valid&&!usableState)throw new SecurityException("設定がありません");
     }
     private static File root(Context host){return host.getApplicationContext().getNoBackupFilesDir();}
+    /**
+     * ほかの枠の設定に書いたポート。読めない枠は飛ばす（ポートを避けるためだけに読む。暗号の包みは開かない）。
+     * <p>
+     * Ports written in the other slots' settings. Unreadable slots are skipped (read only to avoid the port; no encrypted envelope is opened).
+     */
+    private static java.util.Set<Integer> otherPorts(Context host,GroupSlot own) {
+        java.util.Set<Integer> ports=new java.util.HashSet<>();
+        for(int index=0;index<GroupSlot.MAX_GROUPS;index++) {
+            if(index==own.index)continue;
+            try {
+                File other=GroupSlot.of(root(host),index).checked().directory;
+                AtomicFile file=new AtomicFile(new File(other,"settings.bin"));
+                if(!exists(file))continue;
+                byte[] config=read(file,StateSettings.MAX_BYTES);
+                try{ports.add(StateSettings.decode(config).port);}finally{Crypto.wipe(config);}
+            }catch(IOException|RuntimeException ignored) {
+                // 読めない枠のポートは避けられないが、ぶつかっても開くのに失敗するだけ。
+                // A port of an unreadable slot cannot be avoided, but a clash only makes opening fail.
+            }
+        }
+        return ports;
+    }
     private static File directory(GroupSlot slot)throws IOException {
         // リンクの保存先は開かない（ほかの枠を指しうる）。
         // A linked storage directory is not opened (it may point at another slot).
@@ -109,28 +136,50 @@ final class AndroidStateStore implements LanRuntime.Storage {
         });
     }
     /**
-     * 起動のときに 2 つ目以降の枠を立ち直らせる。この回では LanController から呼ばない。
+     * 起動のときに 2 つ目以降の枠を立ち直らせる。LanGroups だけが呼ぶ。
      * 呼んでよいのは、起動のとき、2 つ目以降の保存を開く前に、作業スレッドでだけ（04 §8.4）。断っても 1 つ目の保存は開ける。
      * <p>
-     * Recovers the second and later slots at start. This round does not call it from LanController.
+     * Recovers the second and later slots at start. Only LanGroups calls it.
      * Call it only at start, before opening any second or later store, on the worker thread (04 §8.4). Even when it refuses, the first store opens.
      */
     static void recoverGroups(Context host)throws Exception {inventory(host).recover(MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE);}
     /**
-     * 空いた枠を目録に書いてから、その保存を開く。開くのに失敗したら、枠を消して目録から外す。この回では LanController から呼ばない。
+     * 空いた枠を目録に書いてから、その保存を開く。開くのに失敗したら、枠を消して目録から外す。LanGroups だけが呼ぶ。
      * <p>
-     * Writes a free slot to the inventory, then opens its store. If opening fails, the slot is deleted and dropped from the inventory. This round does not call it from LanController.
+     * Writes a free slot to the inventory, then opens its store. If opening fails, the slot is deleted and dropped from the inventory. Only LanGroups calls it.
      */
     static AndroidStateStore addGroup(Context host)throws Exception {
         return inventory(host).add(slot->new AndroidStateStore(host,slot),MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE);
     }
     /**
-     * 2 つ目以降の枠を、そのディレクトリと別名だけ消して外す。この回では LanController から呼ばない。
+     * 2 つ目以降の枠を、そのディレクトリと別名だけ消して外す。LanGroups が、そのグループの制御を止めたあとで呼ぶ。
      * <p>
-     * Removes a second or later slot, deleting only its directory and alias. This round does not call it from LanController.
+     * Removes a second or later slot, deleting only its directory and alias. LanGroups calls it after stopping that group's controller.
      */
     static void removeGroup(Context host,int index,Runnable stop,Runnable wipe)throws Exception {
         inventory(host).remove(index,MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE,stop,wipe);
+    }
+    /**
+     * 目録が壊れているときに、利用者の操作で 2 つ目以降の枠をすべて外す（9 章の 38）。1 つ目には触れない。
+     * <p>
+     * When the inventory is broken, removes every second or later slot on the user's request (chapter 9 item 38). The first slot is not touched.
+     */
+    static void resetGroups(Context host)throws Exception {inventory(host).reset(MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE);}
+    /**
+     * LanGroups が使う、この端末の目録と枠の保存の口。
+     * <p>
+     * The inventory and slot storage operations of this device, used by LanGroups.
+     */
+    static LanGroups.Slots groupSlots(Context host) {
+        Context application=host.getApplicationContext();
+        return new LanGroups.Slots(){
+            public void recover()throws Exception{recoverGroups(application);}
+            public java.util.Set<Integer> listed()throws Exception{return inventory(application).slots();}
+            public GroupSlot slot(int index){return GroupSlot.of(root(application),index);}
+            public GroupSlot add()throws Exception{return addGroup(application).slot;}
+            public void remove(int index)throws Exception{removeGroup(application,index,()->{},()->{});}
+            public void reset()throws Exception{resetGroups(application);}
+        };
     }
     private static void marker(AtomicFile file)throws IOException {
         FileOutputStream stream=file.startWrite();
