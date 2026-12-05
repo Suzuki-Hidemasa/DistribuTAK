@@ -16,7 +16,12 @@ import java.util.function.LongSupplier;
  * Vは検証済みの不変の値。実際の署名・期限の検査と版の比較は核Bから渡す。
  */
 public final class DhtNode<V> {
-    /** COMPLETE は探し終えた場合のほかに、値を得て送った返事の決着がついた場合も含む。 */
+    /**
+     * COMPLETE は探し終えた場合のほかに、値を得たあと、値を返した一番近い相手より近い候補に聞き終えた場合（返事待ち・つなぎ中・聞く先が残らない場合）も含む（DTAK-16）。
+     * <p>
+     * COMPLETE covers a finished search and also, after a value, the case where the candidates closer than the nearest peer that returned a value
+     * have all been asked (no reply pending, nothing connecting, nothing left to ask; DTAK-16).
+     */
     public enum Stop { COMPLETE,QUERY_LIMIT,DEADLINE,CLOCK_RESET,NETWORK_CHANGED }
     @FunctionalInterface public interface Verifier<V> {
         /** 不正な記録はnullで断る。RuntimeExceptionも全て拒否として扱い、文は記録しない。引数はコピー。 */
@@ -98,7 +103,11 @@ public final class DhtNode<V> {
          * The id of the peer closest to the target among those that returned a verified value (the boundary after the value mark).
          */
         private DhtId nearestValue;
-        /** poll の回の数。The count of poll passes. */
+        /**
+         * poll の回の数。
+         * <p>
+         * The count of poll passes.
+         */
         private long pass;
         private long receivedOrder;
         private Result<V> result;
@@ -276,7 +285,8 @@ public final class DhtNode<V> {
             if(carried) {
                 candidate.record=record.clone();candidate.order=++receivedOrder;markValue(candidate.contact.id());
             } else {
-                // 検証済みの値を運んだ返事の連絡先は候補に足さない（値の探索はもう近づけない）。
+                // 検証済みの値を運んだ返事の連絡先は候補に足さない（案 B のまま。境目より近い候補は、値の無い返事の連絡先から足す）。
+                // Contacts in a reply that carried a verified value are not added as candidates (unchanged from plan B; candidates closer than the boundary come from the contacts of replies without a value).
                 for(Contact contact:contacts){add(Objects.requireNonNull(contact));if(done())break;}
             }
             // 印が立っていて、もう聞く物が無ければ、poll を待たずにその場で終える。近い候補が残れば poll で問い合わせる。

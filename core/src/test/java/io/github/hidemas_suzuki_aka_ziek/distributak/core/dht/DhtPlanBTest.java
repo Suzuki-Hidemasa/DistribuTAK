@@ -116,7 +116,8 @@ class DhtPlanBTest {
             assertTrue(lookup.done());assertEquals(9,lookup.result().value().orElseThrow().version());
         }
     }
-    // D: 印のあとは新しい問い合わせを出さない。送った問い合わせの 3 秒の再送と 6 秒の失敗は残る。
+    // D: 印のあと、値を返した相手（ここでは一番近い 1）より近い候補が無ければ、新しい問い合わせを出さない。送った問い合わせの 3 秒の再送と 6 秒の失敗は残る。
+    // D: after the mark, no new queries are sent when no candidate is closer than the peer that returned the value (here the closest, peer 1). The 3-second resend and 6-second failure of sent queries stay.
     @Test void afterTheMarkNoNewQueriesAreSentButResendAndFailureStay() {
         var p=new P();p.seed(1,2,3,4,5,6,7,8);var lookup=p.node.findValue(TARGET);p.node.poll();
         assertEquals(3,p.script.sent.size());
@@ -163,12 +164,14 @@ class DhtPlanBTest {
         assertEquals(0,p.node.connectingTimedOut());assertEquals(0,p.node.unavailableFailed());
         assertEquals(lookup.result().queried(),lookup.result().responded()+p.node.connectingReleased());
     }
+    // 境目（値を返した 1）より遠いつなぎ中だけが残るなら、印でその場で終わる。
+    // If only connecting peers farther than the boundary (peer 1, which returned the value) remain, the lookup ends at the mark.
     @Test void aLookupWithOnlyConnectingPeersLeftFinishesAtTheMark() {
         var p=new P();p.script.set(2,DhtTransport.Readiness.CONNECTING);p.script.set(3,DhtTransport.Readiness.CONNECTING);
         p.seed(1,2,3);var lookup=p.node.findValue(TARGET);p.node.poll();
         assertEquals(1,p.script.sent.size());
         p.reply(0,List.of(),bytes(6,1));
-        assertTrue(lookup.done(),"返事待ちが 0 なら、つなぎ中が残っていても終わる");
+        assertTrue(lookup.done(),"返事待ちが 0 で、残るつなぎ中が境目より遠いなら終わる");
         assertEquals(new Val(6,1),lookup.result().value().orElseThrow());assertEquals(2,p.node.connectingReleased());
         assertFalse(p.node.isReferenced(DhtIdTest.id(2)));assertFalse(p.node.isReferenced(DhtIdTest.id(3)));
     }
