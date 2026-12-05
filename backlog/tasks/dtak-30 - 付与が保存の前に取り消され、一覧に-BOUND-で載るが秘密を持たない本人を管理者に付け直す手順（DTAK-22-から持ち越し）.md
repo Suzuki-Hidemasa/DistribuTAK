@@ -4,6 +4,7 @@ title: 付与が保存の前に取り消され、一覧に BOUND で載るが秘
 status: To Do
 assignee: []
 created_date: '2026-12-04 14:55'
+updated_date: '2026-12-05 04:57'
 labels: []
 dependencies: []
 priority: low
@@ -22,3 +23,9 @@ DTAK-22（PR #36）で、付与の再送で後続の一覧が届いて保存の�
 - [ ] #2 決めた動きを確かめる試験が、機能の欠如で落ちる形で先にある
 - [ ] #3 核・プラグインの全試験が 0 失敗・0 スキップ、lint エラー 0、NewApi 0
 <!-- AC:END -->
+
+## Implementation Notes
+
+<!-- SECTION:NOTES:BEGIN -->
+2026-12-05 利用者の決定: 新しい仕組みは作らず、ほかの管理者が既存の「管理者を外す」でその BOUND の項目を外してから、もう一度「管理者にする」を押す手順にする。画面でその手順を案内する（付与を取り消したときの文 DTAK-31 と、管理者の一覧で秘密を持たない BOUND の本人が見える所）。
+<!-- SECTION:NOTES:END -->
