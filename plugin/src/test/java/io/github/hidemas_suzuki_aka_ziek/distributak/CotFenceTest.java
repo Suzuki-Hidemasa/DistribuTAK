@@ -32,4 +32,12 @@ public class CotFenceTest {
         var gate=new CotFence();gate.begin(0);gate.saved(Set.of("received"));gate.registered(true,0);gate.stop();gate.registered(true,0);
         assertFalse(gate.ready());assertFalse(gate.consume("received",false,Set.of()));
     }
+    @Test public void sharedFenceHoldsEveryGroupsLimitButNoMore() {
+        // 柵は全グループで 1 つなので、グループごとの上限の和まで持つ（04 §8.4）。
+        // The fence is shared by all groups, so it holds up to the sum of the per-group limits (04 §8.4).
+        var full=new java.util.HashSet<String>();
+        for(int n=0;n<io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncState.MAX_UIDS*GroupSlot.MAX_GROUPS;n++)full.add("u"+n);
+        var gate=new CotFence();gate.saved(full);assertTrue(gate.contains("u0"));
+        full.add("over");assertThrows(IllegalArgumentException.class,()->gate.saved(full));
+    }
 }

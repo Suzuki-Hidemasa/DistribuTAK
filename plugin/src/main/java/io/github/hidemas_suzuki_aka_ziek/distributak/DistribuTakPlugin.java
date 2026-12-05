@@ -61,7 +61,9 @@ public final class DistribuTakPlugin extends AbstractPlugin {
         Component(IHostUIService hostUI) { this.hostUI = hostUI; }
         @Override public void onCreate(Context context, Intent intent, MapView map) {
             screen = new LanScreen(map.getContext());
-            controller = AndroidLanRuntime.create(map.getContext(), screen, DistribuTakPlugin::checkBouncyCastleLoader,map);
+            // ATAK の口と柵は、端末で 1 つのハブにまとめる。今は 1 つ目のグループだけがその口を使う（2 つ目は段 4）。
+            // The ATAK port and fence are gathered into one hub per device. For now only the first group uses it (the second is stage 4).
+            controller = AndroidLanRuntime.create(map.getContext(), screen, DistribuTakPlugin::checkBouncyCastleLoader, AndroidLanRuntime.hub(map));
             screen.attach(controller);
             registerReceiver(context, new BroadcastReceiver() {
                 @Override public void onReceive(Context host, Intent event) {
