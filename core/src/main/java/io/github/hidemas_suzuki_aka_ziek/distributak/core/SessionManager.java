@@ -445,6 +445,17 @@ public final class SessionManager implements AutoCloseable {
         if(u==null) return false;
         dropUnconfirmed(u);return true;
     }
+    /**
+     * 握手の鍵も同じときだけ、未確認の宛先を消す（DTAK-33）。表にいる相手・相手から始まった握手には触れない。消したら true。
+     * <p>
+     * Removes the unconfirmed target only when the handshake key is also the same (DTAK-33). Peers in the table and handshakes started by the peer
+     * are not touched. Returns true if it was removed.
+     */
+    synchronized boolean dropUnconfirmed(byte[] nodeId,byte[] handshakeKey) {
+        Crypto.length(nodeId,32);Crypto.length(handshakeKey,32);Unconfirmed u=unconfirmed.get(key(nodeId));
+        if(u==null||!Crypto.equal(u.handshakeKey,handshakeKey)) return false;
+        dropUnconfirmed(u);return true;
+    }
     synchronized boolean hasUnconfirmed(byte[] nodeId) { Crypto.length(nodeId,32);return !closed&&unconfirmed.containsKey(key(nodeId)); }
     synchronized int unconfirmedCount() { return unconfirmed.size(); }
     /** 未確認の宛先の 2 通目。全部の検査が通ったときだけ Peer を作る。失敗は Peer を作らず宛先を消して投げる。 */

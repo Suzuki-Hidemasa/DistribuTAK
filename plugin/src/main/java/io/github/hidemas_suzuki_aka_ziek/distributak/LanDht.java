@@ -104,6 +104,22 @@ final class LanDht implements DhtLink {
         /** 見つけた相手へ握手を始める。通らなければ IllegalStateException か SecurityException。 */
         void start(byte[] node,byte[] handshakeKey,InetSocketAddress address);
 
+        /**
+         * あきらめた試みの、核の未確認の項目を落とす（DTAK-33。核の {@code UdpEndpoint.abandonDiscovered}）。番号・握手の鍵・番地が始めたときと同じ項目だけを落とす。
+         * 落としたら true。既定は何もしない（試験の偽物）。
+         * <p>
+         * Drops the core's unconfirmed entry of an abandoned attempt (DTAK-33, the core's {@code UdpEndpoint.abandonDiscovered}). Only an entry whose id,
+         * handshake key and address equal the ones it was started with is dropped. Returns true if dropped. The default does nothing (test fakes).
+         *
+         * @param node 相手の番号。The peer id.
+         * @param handshakeKey 始めたときの握手の鍵。The handshake key it was started with.
+         * @param address 始めたときの番地。The address it was started with.
+         * @return 落としたら true。True if dropped.
+         */
+        default boolean abandon(byte[] node,byte[] handshakeKey,InetSocketAddress address) {
+            return false;
+        }
+
         /** 世代を 1 つ進めて、その値を返す（セッションの管理側の世代。揮発の相手は忘れる）。 */
         long nextGeneration();
     }
@@ -627,11 +643,13 @@ final class LanDht implements DhtLink {
      * メンバーを探す QR で読んだ相手へ握手を始める。番地は今の Wi-Fi の IPv4 の同じサブネットの別の端末だけ（0.0.0.0・ブロードキャスト・
      * マルチキャスト・ループバック・自分の番地は断る）。UDP の口は 49152〜65535 だけ。自分・失効した相手も断る。値は連絡先の覚え（known）に入れない。核の発見の口（{@code startDiscovered}）を使うので、
      * 2 通目の証明書の身元と握手の鍵が QR の値と合わなければ、核が相手を表に入れない。新しい信頼は足さない。10 秒・20 秒のあとに 1 通目を送り直す。
+     * 30 秒であきらめたら、核の未確認の項目も落とす（DTAK-33）。
      * <p>
      * Starts a handshake toward a peer read from a peer discovery QR code. The address must be another device on the same subnet of the current IPv4 Wi-Fi
      * (0.0.0.0, broadcast, multicast, loopback and its own address are refused). The UDP port must be 49152 to 65535. Itself and revoked peers are refused too. The values are not put into the contact memory (known). It uses the core's discovery entry
      * ({@code startDiscovered}), so if the identity and handshake key of the certificate in the second message differ from the QR values, the core does not
      * add the peer. No new trust is added. The first message is sent again after 10 and 20 seconds.
+     * When it gives up after 30 seconds, it also drops the core's unconfirmed entry (DTAK-33).
      *
      * @param node 相手の番号（身元の公開鍵の BLAKE2s）。The peer id (BLAKE2s of the identity public key).
      * @param handshakeKey 相手の握手の鍵。The peer's handshake key.
@@ -720,6 +738,7 @@ final class LanDht implements DhtLink {
                     try {
                         wire.start(c.node().bytes(),c.handshakeKey(),new InetSocketAddress(InetAddress.getByAddress(c.ipv4()),c.port()));
                     } catch(SecurityException refused) {
+                        abandonContact(attempt.contact);
                         volatileMine.remove(peer);
                         done.add(peer);
                     } catch(Exception ownSide) {
@@ -730,12 +749,32 @@ final class LanDht implements DhtLink {
                 continue;
             }
             if(reached(now,attempt.began+CONTACT_GIVE_UP)) {
+                abandonContact(attempt.contact);
                 volatileMine.remove(peer);
                 done.add(peer);
             }
         }
         for(DhtId id:done) {
             contacts.remove(id);
+        }
+    }
+
+    /**
+     * あきらめた QR の試みの、核の未確認の項目を落とす（DTAK-33。04 §5.2）。番号・握手の鍵・番地が試みと同じ項目だけが落ちる。
+     * 落とさないと、核の項目が 90 秒まで残り、本物の相手と、どちらから始めてもつながらない。失敗しても次の相手の処理は続ける。
+     * <p>
+     * Drops the core's unconfirmed entry of an abandoned QR attempt (DTAK-33, 04 §5.2). Only the entry whose id, handshake key and address match the
+     * attempt is dropped. Otherwise the core's entry stays for up to 90 seconds and the real peer cannot connect, whichever side starts. A failure
+     * does not stop the processing of the next peer.
+     *
+     * @param c あきらめた試みの値。The values of the abandoned attempt.
+     */
+    private void abandonContact(DhtWire.NodeContact c) {
+        try {
+            wire.abandon(c.node().bytes(),c.handshakeKey(),new InetSocketAddress(InetAddress.getByAddress(c.ipv4()),c.port()));
+        } catch(Exception|LinkageError ignored) {
+            // 核の項目は 90 秒で消えるので、ここでは何もしない。
+            // The core's entry expires in 90 seconds, so nothing is done here.
         }
     }
 
@@ -1106,6 +1145,10 @@ final class LanDht implements DhtLink {
 
         @Override public void start(byte[] node,byte[] handshakeKey,InetSocketAddress address) {
             endpoint.startDiscoveredIfPermitted(node,handshakeKey,address);
+        }
+
+        @Override public boolean abandon(byte[] node,byte[] handshakeKey,InetSocketAddress address) {
+            return endpoint.abandonDiscovered(node,handshakeKey,address);
         }
 
         @Override public long nextGeneration() {
