@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package io.github.hidemas_suzuki_aka_ziek.distributak;
 
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.time.Clock;
 import java.time.Instant;
@@ -82,14 +83,29 @@ public class LanDhtWiringTest {
         // The targets started and an exception to throw on start (for the peer discovery QR tests).
         final List<InetSocketAddress> startedTo=new ArrayList<>();
         RuntimeException startFailure;
+        /**
+         * start と abandon を呼ばれた順に、値つきで残す（DTAK-33）。形は「start:」か「abandon:」のあとに値。
+         * <p>
+         * Records start and abandon calls with their values in call order (DTAK-33). The form is "start:" or "abandon:" followed by the values.
+         */
+        final List<String> calls=new ArrayList<>();
+        static String values(byte[] node,byte[] handshakeKey,InetSocketAddress address){
+            return java.util.Arrays.toString(node)+"/"+java.util.Arrays.toString(handshakeKey)+"/"+address;
+        }
         @Override public void start(byte[] node,byte[] handshakeKey,InetSocketAddress address){
             // 相手がいないので、始めた回数だけ数える
             started++;
             startedTo.add(address);
+            calls.add("start:"+values(node,handshakeKey,address));
             if(startFailure!=null) {
                 throw startFailure;
             }
         }
+        @Override public boolean abandon(byte[] node,byte[] handshakeKey,InetSocketAddress address){
+            calls.add("abandon:"+values(node,handshakeKey,address));
+            return true;
+        }
+        long count(String call){return calls.stream().filter(call::equals).count();}
         @Override public long nextGeneration(){
             generations++;
             return generations;
@@ -1219,7 +1235,7 @@ public class LanDhtWiringTest {
         assertNull(rig.dht.directoryForTest(new DhtId(x[0])));
     }
 
-    @Test public void unansweredQrPeerGetsFirstMessagesAtZeroTenTwentyOnly() {
+    @Test public void unansweredQrPeerGetsFirstMessagesAtZeroTenTwentyOnly() throws Exception {
         Rig rig=new Rig(LanDht.JITTER_MILLIS);
         byte[][] x=qrPeer(22);
         byte[] address={(byte)192,0,2,(byte)202};
@@ -1240,6 +1256,11 @@ public class LanDhtWiringTest {
         assertEquals(List.of(0,10,20),at);
         assertFalse("30 秒であきらめる",rig.dht.contactPending(x[0]));
         assertEquals(0,rig.dht.volatileCount());
+        // あきらめたとき、試みと同じ値で核の未確認の項目を 1 回だけ落とす（DTAK-33）。
+        // On giving up, the core's unconfirmed entry is dropped exactly once with the attempt's values (DTAK-33).
+        String values=FakeWire.values(x[0],x[1],new InetSocketAddress(InetAddress.getByAddress(address),50000));
+        assertEquals(1,rig.wire.count("abandon:"+values));
+        assertEquals("abandon:"+values,rig.wire.calls.get(rig.wire.calls.size()-1));
     }
 
     @Test public void qrContactsAreCappedAtMaxContacts() {
@@ -1265,5 +1286,103 @@ public class LanDhtWiringTest {
         assertEquals(LanDht.ContactStart.STARTED,rig.dht.startContact(x[0],x[1],address,65535));
         byte[][] y=qrPeer(24);
         assertEquals(LanDht.ContactStart.STARTED,rig.dht.startContact(y[0],y[1],new byte[]{(byte)192,0,2,(byte)204},49152));
+    }
+
+    // ---- DTAK-33: あきらめた QR の試みの核の未確認の項目を落とす（04 §5.2）----
+    // ---- DTAK-33: dropping the core's unconfirmed entry of an abandoned QR attempt (04 §5.2) ----
+
+    /**
+     * 送り直しで核が断った（SecurityException）ときも、試みと同じ値で 1 回だけ落とし、試みを終える。
+     * <p>
+     * When the core refuses a resend (SecurityException), the entry is also dropped exactly once with the attempt's values and the attempt ends.
+     */
+    @Test public void refusedQrResendDropsTheCoreEntryOnce() throws Exception {
+        Rig rig=new Rig(LanDht.JITTER_MILLIS);
+        byte[][] x=qrPeer(26);
+        byte[] address={(byte)192,0,2,(byte)206};
+        rig.at(0);
+        assertEquals(LanDht.ContactStart.STARTED,rig.dht.startContact(x[0],x[1],address,50000));
+        String values=FakeWire.values(x[0],x[1],new InetSocketAddress(InetAddress.getByAddress(address),50000));
+        assertEquals(0,rig.wire.count("abandon:"+values));
+        rig.wire.startFailure=new SecurityException("refused");
+        for(int t=1;t<=10;t++) {
+            rig.step(t);
+        }
+        assertEquals(List.of("start:"+values,"start:"+values,"abandon:"+values),rig.wire.calls);
+        assertFalse(rig.dht.contactPending(x[0]));
+        assertEquals(0,rig.dht.volatileCount());
+        // 30 秒を過ぎても、もう落とさない（試みは終わっている）。
+        // After 30 seconds nothing more is dropped (the attempt has ended).
+        for(int t=11;t<=40;t++) {
+            rig.step(t);
+        }
+        assertEquals(1,rig.wire.count("abandon:"+values));
+    }
+
+    /**
+     * DHT の発見が同じ値で始めた握手と重なっていたら、QR のあきらめで核の項目は落ちるが、DHT は次の予定で同じ値で始め直す。
+     * 始め直してつながることは、核の UdpEndpointDiscoveredStartTest で確かめる。
+     * <p>
+     * If a handshake started with the same values by DHT discovery overlaps, giving up the QR attempt drops the core's entry, but the DHT starts again
+     * with the same values at its next scheduled time. That such a restart connects is checked in the core's UdpEndpointDiscoveredStartTest.
+     */
+    @Test public void dhtHandshakeWithTheSameValuesStartsAgainAfterTheQrDrop() throws Exception {
+        Rig rig=new Rig(0);
+        rig.pair(realPeer());
+        byte[] otherSecret=new byte[32];
+        java.util.Arrays.fill(otherSecret,(byte)3);
+        DhtWire.NodeContact other=new DhtWire.NodeContact(DhtId.fromIdentityPublicKey(Crypto.ed25519Public(otherSecret)),
+            Crypto.x25519Public(otherSecret),new byte[]{(byte)192,0,2,9},50000);
+        String values=FakeWire.values(other.node().bytes(),other.handshakeKey(),new InetSocketAddress(InetAddress.getByAddress(other.ipv4()),50000));
+        // QR の試みを 15 秒前に始めたことにする（あきらめるのは 15 秒）。QR の 1 通目は 3 回だけ。
+        // The QR attempt is treated as started 15 seconds earlier (it gives up at 15 seconds). The QR sends the first message only 3 times.
+        rig.at(-15);
+        assertEquals(LanDht.ContactStart.STARTED,rig.dht.startContact(other.node().bytes(),other.handshakeKey(),other.ipv4(),other.port()));
+        DhtWire.Message ask=null;
+        for(int t=1;t<10&&ask==null;t++) {
+            rig.step(t);
+            answerProbes(rig);
+            for(int i=0;i<rig.wire.sent.size();i++) {
+                DhtWire.Message m=DhtWire.parse(rig.wire.sent.get(i));
+                if(m.op()==DhtWire.Op.FIND_NODE) {
+                    ask=m;
+                }
+            }
+        }
+        assertNotNull("探しものが始まっている",ask);
+        assertTrue(rig.deliver(DhtWire.nodes(rig.group,ask.requestId(),ask.target(),ask.page(),true,List.of(other))));
+        for(int t=10;t<=60;t++) {
+            rig.step(t);
+        }
+        int abandoned=rig.wire.calls.indexOf("abandon:"+values);
+        assertTrue("QR の試みをあきらめて落とした",abandoned>=0);
+        assertEquals(1,rig.wire.count("abandon:"+values));
+        assertFalse(rig.dht.contactPending(other.node().bytes()));
+        long before=rig.wire.calls.subList(0,abandoned).stream().filter(("start:"+values)::equals).count();
+        long after=rig.wire.calls.subList(abandoned,rig.wire.calls.size()).stream().filter(("start:"+values)::equals).count();
+        assertTrue("落とす前に DHT も同じ値で始めていた（QR の 3 回より多い）",before>LanDht.TRY_OFFSET.length);
+        assertTrue("落としたあと、DHT が次の予定で同じ値で始め直す",after>=1);
+    }
+
+    /**
+     * DHT だけが止まる（fault）ときも、端点は生きているので、続いていた QR の試みの核の項目を落とす。
+     * <p>
+     * When only the DHT stops (fault), the endpoint is alive, so the core's entry of an ongoing QR attempt is dropped too.
+     */
+    @Test public void faultDropsTheCoreEntryOfAnOngoingQrAttempt() throws Exception {
+        Rig rig=new Rig(LanDht.JITTER_MILLIS);
+        byte[][] x=qrPeer(27);
+        byte[] address={(byte)192,0,2,(byte)207};
+        rig.at(0);
+        assertEquals(LanDht.ContactStart.STARTED,rig.dht.startContact(x[0],x[1],address,50000));
+        String values=FakeWire.values(x[0],x[1],new InetSocketAddress(InetAddress.getByAddress(address),50000));
+        // 保存の相手を読む口が例外を出す。次の 1 歩で DHT だけが止まる。
+        // The entry that reads the stored peer throws. The next step stops only the DHT.
+        rig.storedThrows=true;
+        rig.step(1);
+        assertFalse(rig.dht.active());
+        assertTrue(rig.logs.contains("DHT_FAILED"));
+        assertEquals(1,rig.wire.count("abandon:"+values));
+        assertFalse(rig.dht.contactPending(x[0]));
     }
 }
