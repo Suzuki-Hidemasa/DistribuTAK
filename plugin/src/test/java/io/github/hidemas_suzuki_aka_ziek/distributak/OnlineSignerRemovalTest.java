@@ -246,10 +246,10 @@ public class OnlineSignerRemovalTest {
     }
     /**
      * 決定 B（起動し直したとき。2026-12-05 の利用者の決定で、今の動きのまま。戻った端末が今どうなるかは {@code returningDeviceAfterRestartIsRefusedButJoinsAgainAfterErase}）: 捨てたあと、保存し直す前に ATAK を起動し直すと、口の期待と核の表が消え、保存の枠も空なので、
-     * 起動し直した側からは接続を始めず、相手が接続し直しても握手を受けない。保存の相手は戻らない。捨てた印は保存しないので、捨てた文も出ない。
+     * 起動し直した側からは接続を始めない。相手が接続し直すと、相手の証明書が有効なら保存しない一時的な相手としてはつながるが（2026-12-05 の利用者の決定）、保存の相手は戻らない。捨てた印は保存しないので、捨てた文も出ない。
      * <p>
      * Decision B (after a restart; by the user's decision of 2026-12-05 the current behaviour stays; what happens to the returning device now is in {@code returningDeviceAfterRestartIsRefusedButJoinsAgainAfterErase}): if ATAK restarts after the drop and before the peer is saved again, the endpoint's expectation and the core table are gone
-     * and the saved slot is empty, so the restarted side neither starts a connection nor accepts the handshake when the peer reconnects. The saved peer does not come back.
+     * and the saved slot is empty, so the restarted side does not start a connection. When the peer reconnects with a valid certificate it may connect as a volatile peer (user's decision of 2026-12-05), but the saved peer does not come back.
      * The dropped mark is not saved, so the drop text is not shown either.
      */
     @Test public void droppedPeerDoesNotComeBackAfterRestart()throws Exception{
@@ -260,12 +260,11 @@ public class OnlineSignerRemovalTest {
                 for(int i=0;i<20;i++){p.a.offset.addAndGet(10_000_000_000L);again.offset.addAndGet(10_000_000_000L);AdminRemovalWindowTest.ticks(3,p.a,again);}
                 assertNull(group(again).peerCertificate);assertFalse(again.ui.last.text.contains(LanController.SIGNER_REMOVED_PEER));
                 assertTrue(again.ui.last.text.contains("相手: 未登録"));
-                // 相手（A）が通信を止めて始め直しても、握手は通らない。
-                // Even when the peer (A) stops and restarts its network, the handshake does not complete.
+                // 相手（A）が通信を止めて始め直すと、一時的な相手としてはつながりうるが、保存の相手の枠には戻らない。
+                // When the peer (A) stops and restarts its network it may connect as a volatile peer, but it does not return to the saved slot.
                 p.a.controller.disconnect();p.a.drain();p.a.controller.connect();p.a.drain();
                 for(int i=0;i<20;i++){p.a.offset.addAndGet(1_000_000_000L);again.offset.addAndGet(1_000_000_000L);AdminRemovalWindowTest.ticks(3,p.a,again);}
                 assertNull(group(again).peerCertificate);assertTrue(again.endpoint().knownPeers().isEmpty());
-                assertFalse(p.a.endpoint().isEstablished(group(again).id()));
             }
         }
     }
