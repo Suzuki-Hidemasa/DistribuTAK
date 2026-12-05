@@ -56,10 +56,12 @@ final class LanGroup implements AutoCloseable {
     /**
      * 開き直しをまたいで引き継ぐ握手の時刻（DTAK-35。04 §3.4）。前に作った管理の最後の時刻の最大値で、増えるだけ。
      * メモリだけに持ち、保存しない（アプリや端末の再起動のあとは引き継がない）。ログに出さない。グループを閉じたら忘れる。
+     * グループを閉じて読み直す開き直しをまたぐ値は、LanController が持ち、{@link #carryTimestamp} で渡す。
      * <p>
      * Handshake timestamp carried over across reopens (DTAK-35; 04 §3.4). The maximum of the last timestamps of managers created
      * before; it only increases. Held only in memory and not saved (not carried over after an app or device restart). Not logged.
-     * Forgotten when the group is closed.
+     * Forgotten when the group is closed. LanController holds the value across reopens that close and reload the group, and passes
+     * it in with {@link #carryTimestamp}.
      */
     private Instant sessionTimestamp;
     /**
@@ -296,6 +298,16 @@ final class LanGroup implements AutoCloseable {
     UdpEndpoint.CloseReason pendingRenewalReason(){return pendingRenewalFailure;}
     byte[] removeRenewal(byte[] peerId){return pendingRenewals.remove(Hex.toHexString(peerId));}
     void restoreRenewal(byte[] peerId,byte[] value){if(value!=null)pendingRenewals.put(Hex.toHexString(peerId),value);}
+    /**
+     * 外から引き継ぐ握手の時刻を足し込む。今の値より後のときだけ採る（増えるだけ。null は無視する）。
+     * <p>
+     * Folds in a handshake timestamp carried over from outside. It is taken only when after the current value (it only increases; null is ignored).
+     *
+     * @param carried 引き継ぐ時刻か null。The carried-over timestamp, or null.
+     */
+    void carryTimestamp(Instant carried){
+        if(carried!=null&&(sessionTimestamp==null||carried.isAfter(sessionTimestamp)))sessionTimestamp=carried;
+    }
     /**
      * 開き直しをまたいで引き継ぐ握手の時刻。前に作った管理の最後の時刻を足し込んでから返す。まだなければ null。
      * <p>

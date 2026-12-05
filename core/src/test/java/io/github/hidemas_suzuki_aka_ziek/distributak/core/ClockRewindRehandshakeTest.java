@@ -160,6 +160,54 @@ class ClockRewindRehandshakeTest {
     }
 
     /**
+     * 同時開始の勝ち側が遅れた時計で作り直し、両方が同時に 1 通目を出しても、すぐにつながる。勝ち側は規則どおり相手の 1 通目を
+     * 捨てるので、自分の 1 通目が受け入れられることだけが頼りになる。引き継がない場合は次の試験で確かめる。
+     * <p>
+     * When the simultaneous-start winner is recreated with a lagging clock and both sides send a first message at the same time,
+     * it connects at once. The winner drops the peer's first message by the rule, so it relies only on its own first message being
+     * accepted. The case without carry-over is checked by the next test.
+     */
+    @Test void winnerBehindTheClockConnectsAtOnceWhenBothStart() {
+        bothStart(true);
+    }
+    /**
+     * 引き継がない勝ち側（アプリの再起動のあとと同じ）は、両方が同時に 1 通目を出すと、相手に自分の 1 通目を断られる。
+     * 相手の守りと同時開始の決まりを緩めていないことを固定する。
+     * <p>
+     * A winner without carry-over (the same as after an app restart) has its first message refused by the peer when both sides send a
+     * first message at the same time. This pins that the peer's guard and the simultaneous-start rule are not loosened.
+     */
+    @Test void freshWinnerBehindTheClockIsRefusedWhenBothStart() {
+        bothStart(false);
+    }
+
+    /**
+     * 勝ち側を遅れた時計で作り直し、両方が同時に 1 通目を出す。勝ち側は相手の 1 通目を捨てる。carry が true なら前の時刻を
+     * 引き継いでつながり、false なら（アプリの再起動のあとと同じ）相手が勝ち側の 1 通目を断る。
+     * <p>
+     * Recreates the winner with a lagging clock and both sides send a first message at the same time. The winner drops the peer's first
+     * message. If carry is true the previous timestamp is carried over and it connects; if false (the same as after an app restart) the
+     * peer refuses the winner's first message.
+     *
+     * @param carry 前の時刻を引き継ぐなら true。True to carry over the previous timestamp.
+     */
+    void bothStart(boolean carry) {
+        try(var n1=f.new Node(1);var n2=f.new Node(2)) {
+            Node winner=low(n1,n2);
+            Node loser=winner==n1?n2:n1;
+            f.connect(winner,loser);f.time.advance(10);
+            winner.sessions.close();
+            try(var w2=rebuild(winner,loser,600_000,carry?winner.sessions.lastTimestamp():null)) {
+                byte[] wf=w2.start(loser.id).packet(),lf=loser.sessions.start(winner.id).packet();
+                // 勝ち側は規則どおり相手の 1 通目を捨てる。 / The winner drops the peer's first message by the rule.
+                assertTrue(w2.receive(lf).outbound().isEmpty());
+                if(carry)finish(w2,winner.id,loser.sessions,loser.id,wf);
+                else refusedAsStale(loser,wf);
+            }
+        }
+    }
+
+    /**
      * 握手をしないまま続けて 2 回作り直しても、引き継いだ時刻は落ちない。2 回目の管理の 1 通目も受け入れられる。
      * <p>
      * Even when recreated twice in a row without a handshake, the carried-over timestamp is not lost. The first message of

@@ -156,6 +156,27 @@ final class LanController implements AutoCloseable {
     private long recoveryBegan;
     private boolean committedNotApplied;
     private boolean recoveryUnavailable;
+    /**
+     * グループを手放して読み直す開き直しをまたいで引き継ぐ握手の時刻（DTAK-35。04 §3.4）。手放す前に、グループが覚えている
+     * 最後の時刻を足し込み、次に口を開くとき（openMember）に渡す。増えるだけ。メモリだけに持ち、保存しない。ログに出さない。
+     * 消去・新しいグループの作成・加入と入り直しの確定（握手の鍵が変わるとき）で忘れる。作業の列だけで触る。
+     * <p>
+     * Handshake timestamp carried over across reopens that release and reload the group (DTAK-35; 04 §3.4). Before releasing, the last
+     * timestamp the group remembers is folded in, and it is passed on the next endpoint open (openMember). It only increases. Held only
+     * in memory and not saved. Not logged. Forgotten on erase, creating a new group, and confirming a join or rejoin (when the handshake
+     * key changes). Touched only on the worker queue.
+     */
+    private java.time.Instant carriedTimestamp;
+    /**
+     * グループの最後の握手の時刻を、引き継ぐ時刻へ足し込む（増えるだけ）。
+     * <p>
+     * Folds the group's last handshake timestamp into the carried-over timestamp (it only increases).
+     */
+    private void carryTimestamp(){
+        if(group==null)return;
+        java.time.Instant last=group.sessionTimestamp();
+        if(last!=null&&(carriedTimestamp==null||last.isAfter(carriedTimestamp)))carriedTimestamp=last;
+    }
     private static final String RECOVERY_UNAVAILABLE="保存がいっぱい。取り直せないため通信を止めています。消去して新しい招待で入り直せます";
     private AdministrationPreparation preparation;
     private Ticket preparationTicket;
@@ -324,6 +345,9 @@ final class LanController implements AutoCloseable {
     private void releaseGroup(){
         rememberPublicGroup();
         unknownOwner=null;unknownList=unknownLocal=null;unknownSecret=null;
+        // 閉じると時刻も消えるので、閉じる前に引き継ぐ時刻へ足し込む（DTAK-35）。
+        // Closing also erases the timestamp, so fold it into the carried-over timestamp before closing (DTAK-35).
+        carryTimestamp();
         if(group!=null){releasePending=!group.tryClose();if(!releasePending)group=null;}
     }
     private void retryRelease(){if(releasePending)releaseGroup();}
@@ -331,6 +355,9 @@ final class LanController implements AutoCloseable {
         requireReady();requireWifi();if(!StoreRecovery.canCreate(savedMember||group!=null,store.erasing()))throw new Unavailable("作成できません");
         LanGroup created=LanGroup.create(store.port(),clock,random);
         try{store.create(created);group=created;created=null;}finally{if(created!=null)created.close();}
+        // 新しいグループは新しい握手の鍵なので、前の時刻を引き継がない（DTAK-35）。
+        // A new group has a new handshake key, so the previous timestamp is not carried over (DTAK-35).
+        carriedTimestamp=null;
         reconnect.enable(Long.MAX_VALUE);openMember();message="グループを作成しました";log("LAN_GROUP_CREATED");
     });}
     private UdpEndpoint.Receiver receiver(long epoch) {return new UdpEndpoint.Receiver(){
@@ -489,6 +516,9 @@ final class LanController implements AutoCloseable {
             // the only cost is one extra recreation.
             boolean slotInCore=group.peerCertificate!=null
                     &&group.state.localCertificateReason(group.peerCertificate,group.peerCertificate.field(1))!=UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_EXPIRED;
+            // 開き直しをまたいで引き継ぐ握手の時刻を渡す（DTAK-35。04 §3.4）。
+            // Pass the handshake timestamp carried over across reopens (DTAK-35; 04 §3.4).
+            group.carryTimestamp(carriedTimestamp);
             sessions=group.sessions(clock,runtime.nanos);
             peerInCore=slotInCore;
             managementClock=new MonotonicClock(runtime.nanos);
@@ -1639,6 +1669,8 @@ final class LanController implements AutoCloseable {
                             if(!rejoin)candidate.pendingPeer(remoteKey,address);
                             operation.staged.set(store.stage(candidate));
                             if(stopped||epoch!=generation.get())throw new Abandoned();
+                            // 引き継ぐ時刻は渡さない。加入の握手の鍵は新しく、相手の時刻の記録（鍵ごと）にまだ載っていないため（DTAK-35）。
+                            // No carried-over timestamp is passed. The join handshake key is new and not yet in the peer's timestamp record (per key) (DTAK-35).
                             manager=new SessionManager(joined.state(),joined.certificate(),operation.handshake,candidate.groupKey,candidate.keyVersion,clock,runtime.nanos,LanGroup.coreGroupSize());
                             operation.candidate.set(candidate);candidate=null;SessionManager result=manager;operation.sessions=result;manager=null;return result;
                         }catch(Exception e){
@@ -1761,7 +1793,7 @@ final class LanController implements AutoCloseable {
         // Even if erasing fails midway, reset the stage-2 wait-time mark and release the group (the restored-key memory is released with the group).
         // Erasing deletes the position choice, so it is reread from storage and passed to the hub (chapter 9 item 43).
         try{store=runtime.stores.erase(this::stopNetwork,this::releaseGroup);}
-        finally{forgetRestored();stopNetwork();releaseGroup();applyPosition();}
+        finally{forgetRestored();stopNetwork();releaseGroup();applyPosition();carriedTimestamp=null;}
         if(wifi==null)wifi=runtime.network.open(()->enqueue(this::networkChanged));
         savedMember=false;savedAdmin=false;administrator=false;publicGroup="";certificateExpired=keyMissed=revokedPeerForgotten=false;storageWarning="";syncUidLimitReached=false;externalLimitReached=false;loadedExternal=null;
         ready=selfCheckPassed;storageStopped=false;invalidStopMarker=false;committedNotApplied=false;recoveryUnavailable=false;joining=false;tx=rx=reject=0;message="消去しました。グループを作るか、新しい招待を読んでください";
@@ -1813,6 +1845,9 @@ final class LanController implements AutoCloseable {
             }catch(Exception e){candidate.close();if(operation.previous!=null){failedJoin();publish();return;}throw e;}
             boolean rejoined=operation.previous!=null;
             joiningOperation=null;operation.close();if(rejoined&&group!=null)group.close();group=candidate;joining=false;
+            // 加入・入り直しは新しい握手の鍵を使い、相手の時刻の記録は鍵ごとに別なので、前の時刻を引き継がない（DTAK-35）。
+            // A join or rejoin uses a new handshake key and the peer's timestamp record is per key, so the previous timestamp is not carried over (DTAK-35).
+            carriedTimestamp=null;
             certificateExpired=keyMissed=false;reconnect.enable(rejoined?runtime.nanos.getAsLong():Long.MAX_VALUE);
             if(rejoined){
                 try{openMember();startPeer();message="握手中";}
