@@ -433,6 +433,11 @@ final class LanDht implements DhtLink {
                 log("DHT_CLOSE_PARTIAL");
             }
         }
+        // 端点は生きているので、続いていた QR の試みの核の未確認の項目も落とす（DTAK-33。close は端点を閉じたあとなので要らない）。
+        // The endpoint is alive, so the core's unconfirmed entries of ongoing QR attempts are dropped too (DTAK-33; close does not need it, as the endpoint is already closed).
+        for(ContactAttempt attempt:new ArrayList<>(contacts.values())) {
+            abandonContact(attempt.contact);
+        }
         clearMemory();
         discardCoreMemory();
         log("DHT_FAILED");
@@ -761,11 +766,13 @@ final class LanDht implements DhtLink {
 
     /**
      * あきらめた QR の試みの、核の未確認の項目を落とす（DTAK-33。04 §5.2）。番号・握手の鍵・番地が試みと同じ項目だけが落ちる。
-     * 落とさないと、核の項目が 90 秒まで残り、本物の相手と、どちらから始めてもつながらない。失敗しても次の相手の処理は続ける。
+     * 落とさないと、核の項目が 90 秒まで残り、そのあいだは本物の相手とつながらないことがある。失敗しても次の相手の処理は続ける。
+     * DHT の発見・入り直しの予定が同じ値で始めた項目と重なっていれば、それも落ちる（それぞれの次の予定で始め直す）。
      * <p>
      * Drops the core's unconfirmed entry of an abandoned QR attempt (DTAK-33, 04 §5.2). Only the entry whose id, handshake key and address match the
-     * attempt is dropped. Otherwise the core's entry stays for up to 90 seconds and the real peer cannot connect, whichever side starts. A failure
+     * attempt is dropped. Otherwise the core's entry stays for up to 90 seconds, and during that time the real peer may not connect. A failure
      * does not stop the processing of the next peer.
+     * If an entry started with the same values by DHT discovery or the rejoin plan overlaps, it is dropped too (each starts again at its next scheduled time).
      *
      * @param c あきらめた試みの値。The values of the abandoned attempt.
      */

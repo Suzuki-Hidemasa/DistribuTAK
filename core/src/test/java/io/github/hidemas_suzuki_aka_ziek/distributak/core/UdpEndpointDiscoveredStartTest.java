@@ -194,6 +194,15 @@ class UdpEndpointDiscoveredStartTest {
             for(byte[] wire:held) socket.send(new DatagramPacket(wire,wire.length,a));
             held.clear();
         }
+        /**
+         * 止めていた 2 通目を送らずに捨て、このあとは止めない（返事が失われた形。DTAK-33）。
+         * <p>
+         * Discards the held second messages without sending them and stops holding from now on (a lost reply; DTAK-33).
+         */
+        synchronized void discardHeld() {
+            holding.set(false);
+            held.clear();
+        }
         @Override public void close() { socket.close(); }
     }
 
@@ -309,7 +318,7 @@ class UdpEndpointDiscoveredStartTest {
             real.endpoint.allowDiscoveredReplies(source->true);
             byte[] forgedKey=randomKey();
             reader.endpoint.startDiscovered(real.id,forgedKey,silent.address());
-            reader.endpoint.abandonDiscovered(real.id,forgedKey,silent.address());
+            assertTrue(reader.endpoint.abandonDiscovered(real.id,forgedKey,silent.address()));
             real.endpoint.startDiscovered(reader.id,handshakeKey(reader),reader.address());
             UdpEndpointTest.await(()->reader.endpoint.isEstablished(real.id)&&real.endpoint.isEstablished(reader.id));
             assertEquals(real.address(),reader.endpoint.peerAddress(real.id));
@@ -379,6 +388,59 @@ class UdpEndpointDiscoveredStartTest {
             assertTrue(a.endpoint.isEstablished(b.id));
         } finally {
             for(var node:nodes)node.close();
+        }
+    }
+
+    /**
+     * 1 通目は届いたが返事が失われた相手は、相手からは始められない（確認待ち）。落としたあと、同じ値で自分から始め直せばつながる。
+     * <p>
+     * A peer that received the first message but whose reply was lost cannot start from its side (waiting for confirmation). After the drop,
+     * starting again from this side with the same values connects.
+     */
+    @Test void restartingWithTheSameValuesAfterTheDropConnectsAPeerThatGotTheFirstMessage() throws Exception {
+        try(var a=fixture.new Node(1,"127.0.0.1");var b=fixture.new Node(2,"127.0.0.1");var relay=new Relay(b.address())) {
+            a.endpoint.allowDiscoveredReplies(source->true);
+            b.endpoint.allowDiscoveredReplies(source->true);
+            a.endpoint.startDiscovered(b.id,handshakeKey(b),relay.address());
+            UdpEndpointTest.await(relay::heldAny);
+            // 相手は 1 通目を受けて確認待ちなので、相手からは始められない。
+            // The peer received the first message and is waiting for confirmation, so it cannot start from its side.
+            assertThrows(IllegalStateException.class,()->b.endpoint.startDiscovered(a.id,handshakeKey(a),a.address()));
+            assertTrue(a.endpoint.abandonDiscovered(b.id,handshakeKey(b),relay.address()));
+            relay.discardHeld();
+            a.endpoint.startDiscovered(b.id,handshakeKey(b),relay.address());
+            UdpEndpointTest.await(()->a.endpoint.isEstablished(b.id)&&b.endpoint.isEstablished(a.id));
+            assertEquals(relay.address(),a.endpoint.peerAddress(b.id));
+        }
+    }
+
+    /**
+     * DHT の発見（startDiscoveredIfPermitted）と同じ値で重なった項目も、落とす口で落ちる。DHT が次の予定で同じ値で始め直せばつながる。
+     * <p>
+     * An entry that overlaps with DHT discovery (startDiscoveredIfPermitted) with the same values is dropped by the drop entry too. When the DHT
+     * starts again with the same values at its next scheduled time, it connects.
+     */
+    @Test void anOverlappingDhtStartIsDroppedTooAndItsNextStartConnects() throws Exception {
+        try(var a=fixture.new Node(1,"127.0.0.1");var b=fixture.new Node(2,"127.0.0.1");var relay=new Relay(b.address())) {
+            a.endpoint.allowDiscoveredReplies(source->true);
+            b.endpoint.allowDiscoveredReplies(source->true);
+            // QR の試みが始め、5 秒あとに DHT が同じ値で送り直す（同じ未確認の項目を使う）。
+            // The QR attempt starts and 5 seconds later the DHT resends with the same values (using the same unconfirmed entry).
+            a.endpoint.startDiscovered(b.id,handshakeKey(b),relay.address());
+            UdpEndpointTest.await(relay::heldAny);
+            fixture.ticks.addAndGet(SessionManager.RETRY_NANOS);
+            assertTrue(a.endpoint.startDiscoveredIfPermitted(b.id,handshakeKey(b),relay.address()));
+            assertEquals(1,a.sessions.unconfirmedCount());
+            // QR の試みをあきらめて落とすと、DHT の分も一緒に落ちる。
+            // Giving up the QR attempt and dropping it drops the DHT's share too.
+            assertTrue(a.endpoint.abandonDiscovered(b.id,handshakeKey(b),relay.address()));
+            assertFalse(a.endpoint.isDiscoveredPending(b.id));
+            assertEquals(0,a.sessions.unconfirmedCount());
+            relay.discardHeld();
+            // DHT の次の予定の送り直し。
+            // The DHT's next scheduled resend.
+            assertTrue(a.endpoint.startDiscoveredIfPermitted(b.id,handshakeKey(b),relay.address()));
+            UdpEndpointTest.await(()->a.endpoint.isEstablished(b.id)&&b.endpoint.isEstablished(a.id));
         }
     }
 }
