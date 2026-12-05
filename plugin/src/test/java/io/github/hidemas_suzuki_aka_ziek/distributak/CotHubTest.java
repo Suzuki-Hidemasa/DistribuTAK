@@ -311,4 +311,22 @@ public class CotHubTest {
         assertTrue(real.listener.externalMarked("m"));
         assertEquals(List.of("a"),groupA.failures);assertTrue(groupB.failures.isEmpty());
     }
+
+    @Test public void positionCanBeTurnedOffPerGroup(){
+        // AC#5: グループごとに「位置を送る／送らない」を選べる（今は位置だけ）。送らないグループにだけ渡さない。
+        // AC#5: each group can choose whether to send the position (only the position for now). Only the group that opted out gets nothing.
+        var real=new Real();var hub=new CotHub(real);var a=hub.port(0);var b=hub.port(1);var groupA=new Group();var groupB=new Group();
+        a.start(groupA,groupA.guarded);b.start(groupB,groupB.guarded);
+        assertTrue(hub.sendsPosition(1));
+        hub.sendPosition(1,false);assertFalse(hub.sendsPosition(1));assertTrue(hub.sendsPosition(0));
+        real.listener.position("self",xml("self",false));
+        assertEquals(List.of("self"),groupA.positions);assertTrue(groupB.positions.isEmpty());
+        // 選んだ値は枠ごとで、口を作り直しても（止めて始め直す・足し直す）残る。
+        // The choice is per slot and stays when the port is rebuilt (stopped and restarted, or re-added).
+        b.stop();var again=hub.port(1);again.start(groupB,groupB.guarded);
+        real.listener.position("self",xml("self",false));assertTrue(groupB.positions.isEmpty());
+        hub.sendPosition(1,true);real.listener.position("self",xml("self",false));
+        assertEquals(List.of("self"),groupB.positions);assertEquals(List.of("self","self","self"),groupA.positions);
+        assertThrows(IllegalArgumentException.class,()->hub.sendPosition(GroupSlot.MAX_GROUPS,false));
+    }
 }

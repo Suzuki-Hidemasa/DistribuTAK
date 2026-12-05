@@ -147,6 +147,15 @@ final class AndroidStateStore implements LanRuntime.Storage {
      */
     static void resetGroups(Context host)throws Exception {inventory(host).reset(MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE);}
     /**
+     * 目録にある枠の数を数える（起動のときのメモリの上限を分ける数。9 章の 39 b）。読めないときは 1。目録は書き換えない（読む口は立ち直りと同じ AtomicFile なので、書きかけの残りを片付けることはある）。LanGroups の作業スレッドが動く前に、画面のスレッドで 1 回だけ呼ぶ。
+     * <p>
+     * Counts the listed slots (the divisor for memory limits at start; chapter 9 item 39 b). 1 when it cannot be read. The inventory is not rewritten (the reader is the same AtomicFile as recovery, so it may tidy a leftover partial write). Called once on the screen thread before the LanGroups worker runs.
+     */
+    static int listedGroups(Context host) {
+        try{return Math.max(1,inventory(host).slots().size());}
+        catch(Exception|LinkageError e){return 1;}
+    }
+    /**
      * LanGroups が使う、この端末の目録と枠の保存の口。
      * <p>
      * The inventory and slot storage operations of this device, used by LanGroups.
@@ -288,8 +297,14 @@ final class AndroidStateStore implements LanRuntime.Storage {
         public boolean exists(){return AndroidStateStore.exists(external);}
         public byte[] read()throws Exception{return AndroidStateStore.read(external,ExternalMarks.MAX_ENVELOPE_BYTES);}
     });}
-    public io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncSpill openSpill(LanGroup group){
-        return new ColdFileStore(new File(directory,"sync-cache"),envelope,group.groupId,group.id(),ColdFileStore.DEFAULT_BYTES,ColdFileStore.DEFAULT_FILES);
+    public io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncSpill openSpill(LanGroup group){return openSpill(group,1);}
+    /**
+     * 退避の 64 MiB と件数を、動いているグループの数で分けて開く（04 §8.4・9 章の 39 b）。1 つのときは今と同じ値。
+     * <p>
+     * Opens the spill with the 64 MiB and the file count split by the number of running groups (04 §8.4, chapter 9 item 39 b). With one group the values are today's.
+     */
+    @Override public io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncSpill openSpill(LanGroup group,int share){
+        return new ColdFileStore(new File(directory,"sync-cache"),envelope,group.groupId,group.id(),GroupBudget.spillBytes(share),GroupBudget.spillFiles(share));
     }
     public ExternalMarks loadExternal(LanGroup group)throws Exception{return externalStorage().load(group);}
     public void saveExternal(LanGroup group,ExternalMarks marks)throws Exception{externalStorage().save(group,marks);}

@@ -12,13 +12,13 @@ import java.util.function.Consumer;
 
 /**
  * 端末で 1 つの CoT の配り口（ハブ。04 §8.4 段 3）。ATAK の口（CotPort）と柵は聞き手を 1 つしか持てないので、本物の口を 1 つだけ預かり、グループごとの口（port）へ配る。
- * 自分の位置は、動いているすべてのグループへ渡す。どれかのグループから受けた uid は、どのグループへも位置として渡さない（AC#1。確かめはこの 1 か所にまとめる）。
+ * 自分の位置は、動いているグループのうち、位置を送ると選んだグループ（既定は送る。AC#5）へ渡す。どれかのグループから受けた uid は、どのグループへも位置として渡さない（AC#1。確かめはこの 1 か所にまとめる）。
  * 柵は全グループで 1 つにし、動いているグループが受けた uid の集合の和を渡す。グループが止まる（消去を含む）と、その分だけを和から外す（9 章の 36）。
  * 本物の口は、最初のグループが始めたときに始め、最後のグループが止まったときに止める。グループが 1 つだけのときは、今までと同じ呼び出しになる。
  * Android に依らないので PC で試す。
  * <p>
  * The device-wide CoT hub (04 §8.4 stage 3). The ATAK port (CotPort) and the fence can hold only one listener, so the hub holds the single real port and hands out a port per group.
- * The own position is passed to every running group. A uid received from any group is never passed to any group as a position (AC#1; the check lives in this one place).
+ * The own position is passed to the running groups that chose to send it (sending by default; AC#5). A uid received from any group is never passed to any group as a position (AC#1; the check lives in this one place).
  * The fence is shared by all groups and gets the union of the uids received by the running groups. When a group stops (including erasing), only its share leaves the union (chapter 9 item 36).
  * The real port starts when the first group starts and stops when the last group stops. With a single group the calls are the same as before.
  * It does not depend on Android, so it is tested on a PC.
@@ -32,6 +32,9 @@ final class CotHub {
     // 柵へ渡した和。lock の中でだけ変える。
     // The union passed to the fence. Changed only inside lock.
     private Set<String> union=Set.of();
+    // 位置を送らない枠（AC#5。枠ごとに選ぶ。既定は送る）。lock の中でだけ読み書きする。口を作り直しても残る。
+    // Slots that do not send the position (AC#5; chosen per slot, sending by default). Read and written only inside lock. It survives rebuilding the port.
+    private final boolean[] positionOff=new boolean[GroupSlot.MAX_GROUPS];
     private final CotPort.Listener fanOut=new FanOut();
 
     /**
@@ -55,15 +58,40 @@ final class CotHub {
     }
 
     /**
-     * 1 つのグループの聞き手と見張りの組。止めたあとに null を読まないよう、lock の中で写して使う。
+     * その枠のグループへ、自分の位置を送るかを選ぶ（AC#5。今は位置だけ）。送らない枠には、ATAK からの自分の位置を渡さない。
+     * 選んだ値はメモリの中だけで、保存はしない（保存の置き場は決まっていない）。
      * <p>
-     * One group's listener and guard. Copied inside lock so a stopped port is never read as null.
+     * Chooses whether the own position is sent to the group of a slot (AC#5; only the position for now). A slot that opted out gets no own position from ATAK.
+     * The choice lives only in memory and is not saved (where to store it is undecided).
+     * @param index 枠の番号。The slot number.
+     * @param send 送るなら true。True to send.
      */
-    private record Binding(CotPort.Listener listener,Consumer<Runnable> guarded){}
+    void sendPosition(int index,boolean send){
+        if(index<0||index>=GroupSlot.MAX_GROUPS)throw new IllegalArgumentException("グループの枠の番号が違います");
+        synchronized(lock){positionOff[index]=!send;}
+    }
+    /**
+     * その枠のグループへ、自分の位置を送るか。
+     * <p>
+     * Whether the own position is sent to the group of a slot.
+     * @param index 枠の番号。The slot number.
+     * @return 送るなら true。True when it is sent.
+     */
+    boolean sendsPosition(int index){
+        if(index<0||index>=GroupSlot.MAX_GROUPS)throw new IllegalArgumentException("グループの枠の番号が違います");
+        synchronized(lock){return !positionOff[index];}
+    }
+
+    /**
+     * 1 つのグループの聞き手と見張りの組。止めたあとに null を読まないよう、lock の中で写して使う。position は、そのとき位置を送るか。
+     * <p>
+     * One group's listener and guard. Copied inside lock so a stopped port is never read as null. position tells whether the position is sent at that moment.
+     */
+    private record Binding(CotPort.Listener listener,Consumer<Runnable> guarded,boolean position){}
     private List<Binding> running(){
         synchronized(lock){
             List<Binding> list=new ArrayList<>();
-            for(Port port:started)list.add(new Binding(port.listener,port.guarded));
+            for(Port port:started)list.add(new Binding(port.listener,port.guarded,!positionOff[port.index]));
             return list;
         }
     }
@@ -88,7 +116,9 @@ final class CotHub {
             // 自分の位置だけを配る。どれかのグループから受けた uid は、印にかかわらず渡さない（AC#1・AC#7）。
             // Only the own position is fanned out. A uid received from any group is never passed, whatever its mark (AC#1, AC#7).
             if(uid==null||!uid.equals(real.selfUid())||received(uid))return;
-            for(Binding port:running())port.guarded.accept(()->port.listener.position(uid,xml));
+            // 位置を送らないと選んだグループには渡さない（AC#5）。
+            // Groups that opted out of sending the position get nothing (AC#5).
+            for(Binding port:running())if(port.position)port.guarded.accept(()->port.listener.position(uid,xml));
         }
         @Override public void external(String uid){
             // どのグループからも受けていない uid は、すべてのグループへ外来として知らせる。どれかのグループから受けた uid は、外来の印を持つグループにだけ知らせる。

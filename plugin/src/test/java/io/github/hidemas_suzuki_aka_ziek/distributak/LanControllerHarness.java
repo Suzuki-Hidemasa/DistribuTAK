@@ -60,10 +60,13 @@ final class LanControllerHarness implements AutoCloseable {
         final StateEnvelope envelope=new StateEnvelope(new StateEnvelopeTest.TestCipher());
         final StateEnvelopeTest.MemoryTarget state=new StateEnvelopeTest.MemoryTarget(),temporary=new StateEnvelopeTest.MemoryTarget(),sync=new StateEnvelopeTest.MemoryTarget(),external=new StateEnvelopeTest.MemoryTarget();
         final GroupStateStorageTest.File settings=new GroupStateStorageTest.File();
-        ColdFileStore spill;int spillOpens;java.io.File spillDirectory;
-        public SyncSpill openSpill(LanGroup group)throws Exception{
+        ColdFileStore spill;int spillOpens,spillShare;java.io.File spillDirectory;
+        public SyncSpill openSpill(LanGroup group)throws Exception{return openSpill(group,1);}
+        // 退避を開いたときの、グループの数で分けた割り当て（9 章の 39 b）。
+        // The share split by the number of groups when the spill was opened (chapter 9 item 39 b).
+        @Override public SyncSpill openSpill(LanGroup group,int share)throws Exception{
             if(spillDirectory==null)spillDirectory=java.nio.file.Files.createTempDirectory("distributak-controller-cache-").toFile();
-            spillOpens++;return spill=new ColdFileStore(spillDirectory,envelope,group.groupId,group.id(),ColdFileStore.DEFAULT_BYTES,ColdFileStore.DEFAULT_FILES);
+            spillOpens++;spillShare=share;return spill=new ColdFileStore(spillDirectory,envelope,group.groupId,group.id(),GroupBudget.spillBytes(share),GroupBudget.spillFiles(share));
         }
         Inet4Address networkAddress;final int initialPort;int port;boolean erased,erasing,initialPending,failSave,failStage;LanGroup creating;int portDraws;volatile int staged;
         volatile Runnable beforeStage=()->{},afterStage=()->{};
@@ -253,6 +256,9 @@ final class LanControllerHarness implements AutoCloseable {
     volatile int jitterValue=LanDht.JITTER_MILLIS;
     private Invitation recordedInvitation;
     final List<String> logs=new CopyOnWriteArrayList<>();final Link link;final Disk disk;final LanController controller;
+    // 動いているグループの数（メモリの上限を分ける数。9 章の 39 b）。
+    // The number of running groups (the divisor for memory limits; chapter 9 item 39 b).
+    volatile int share=1;
     LanControllerHarness()throws Exception {this(null);}
     LanControllerHarness(Disk existing)throws Exception {this(existing,CotPort.NONE);}
     LanControllerHarness(Disk existing,CotPort cot)throws Exception {this(existing,cot,System::nanoTime);}
@@ -280,7 +286,7 @@ final class LanControllerHarness implements AutoCloseable {
                     return InvitationQr.encode(value,size);
                 },cot,io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncLimits.DEFAULT,new java.util.Random(){
                     @Override public int nextInt(int bound){return Math.min(jitterValue,bound-1);}
-                });
+                },()->share);
         controller=new LanController(ui,runtime);drain();assertEquals(expectReady,ui.last.ready);
     }
     static int freePort()throws Exception {

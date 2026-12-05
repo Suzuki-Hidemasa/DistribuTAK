@@ -515,7 +515,11 @@ final class LanController implements AutoCloseable {
         captureBaseline.restore(initial);
         long epoch=generation.get();syncReceived=initial.receivedUids();importExternal=loadedExternal;
         var imports=new CotImportGate(main,()->!stopped&&epoch==generation.get(),()->importExternal,source,CotPort.REAL_IMPORT_ENABLED,runtime.cot::accept,importStatus::gateSkipped,importStatus::invalidInput);
-        var cache=new SyncCache(store.openSpill(group),Math.max(1,Math.min(4*1024*1024,runtime.syncLimits.totalBytes()/4)),8192,runtime.nanos,random);
+        // メモリと退避の上限は、同期を始めるときに動いているグループの数で分ける（04 §8.4・9 章の 39 b）。1 つのときは今と同じ値。
+        // Memory and spill limits are split by the number of running groups when sync starts (04 §8.4, chapter 9 item 39 b). With one group they are today's values.
+        int share=GroupBudget.share(runtime.groupShare.getAsInt());
+        var limits=GroupBudget.limits(runtime.syncLimits,share);
+        var cache=new SyncCache(store.openSpill(group,share),GroupBudget.cacheBytes(limits),GroupBudget.cacheEntries(share),runtime.nanos,random);
         try{sync=new CotSync(group.id(),initial,clock,runtime.nanos,new CotSync.Store(){
             private void saved(SyncState snapshot){syncUidLimitReached=snapshot.uidCount()>=SyncState.MAX_UIDS;syncReceived=snapshot.receivedUids();runtime.cot.saved(syncReceived);runtime.cot.captureSaved(snapshot);}
             public void save(SyncState snapshot)throws Exception{store.saveSync(group,snapshot);saved(snapshot);}
@@ -526,7 +530,7 @@ final class LanController implements AutoCloseable {
         },
                 (peer,session,plain)->endpoint!=null&&endpoint.sendIfSession(peer,session,plain,CorePersistenceCoordinator.Operation.COT_SEND),
                 imports::notice,random,MINIMUM_COT_INTERVAL_NANOS,loadedExternal,
-                marks->{store.saveExternal(group,marks);importExternal=marks;externalLimitReached=marks.full();importStatus.savedMarks(marks.size());},runtime.syncLimits,cache);}
+                marks->{store.saveExternal(group,marks);importExternal=marks;externalLimitReached=marks.full();importStatus.savedMarks(marks.size());},limits,cache);}
         catch(RuntimeException e){cache.close();throw e;}
         loadedExternal=null;
         String selfUid=runtime.cot.selfUid();

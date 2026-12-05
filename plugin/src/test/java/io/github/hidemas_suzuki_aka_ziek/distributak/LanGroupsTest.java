@@ -493,4 +493,188 @@ public class LanGroupsTest {
         assertTrue(f.ui.last.text.contains("ポートを保存しました"));
         assertEquals(50001,f.disk.port);
     }
+
+    @Test public void memoryShareCountsRunningGroupsIncludingTheOneBeingOpened()throws Exception {
+        // 9 章の 39 b: メモリの上限は動いているグループの数で分ける。開いている途中の枠も数に入れる（その制御が分けた値で始まるように）。
+        // Chapter 9 item 39 b: memory limits are split by the number of running groups. A slot being opened counts too (so its controller starts with the split value).
+        populate(0);
+        var a=harness();
+        List<Integer> seen=new ArrayList<>();
+        LanGroups[] holder={null};
+        LanGroups.Controllers counting=slot->{seen.add(holder[0].share());return controllers.open(slot);};
+        var groups=new LanGroups(a.controller,slots,counting,work,Runnable::run);holder[0]=groups;
+        assertEquals(1,groups.share());
+        groups.start();drainAll();
+        assertEquals(1,groups.share());
+        groups.add();drainAll();
+        assertEquals(List.of(2),seen);
+        assertEquals(2,groups.share());
+        groups.remove(1);drainAll();
+        assertEquals(1,groups.share());
+    }
+
+    @Test public void memoryShareAtStartCountsTheListedSecondGroup()throws Exception {
+        populate(0);inventory.reserve();populate(1);
+        List<Integer> seen=new ArrayList<>();
+        LanGroups[] holder={null};
+        LanGroups.Controllers counting=slot->{seen.add(holder[0].share());return controllers.open(slot);};
+        var groups=new LanGroups(harness().controller,slots,counting,work,Runnable::run);holder[0]=groups;
+        groups.start();drainAll();
+        assertEquals(List.of(2),seen);assertEquals(2,groups.share());
+    }
+
+    @Test public void memoryShareFallsBackWhenTheSecondCannotOpen()throws Exception {
+        populate(0);
+        LanGroups.Controllers failing=slot->{throw new IllegalStateException("private detail");};
+        var groups=new LanGroups(harness().controller,slots,failing,work,Runnable::run);
+        groups.start();drainAll();groups.add();drainAll();
+        assertEquals(1,groups.share());
+        assertFalse(groups.leftover());
+    }
+
+    /**
+     * 画面の代わり。どの制御が結ばれたか・見えているかを覚える。
+     * <p>
+     * A stand-in for the screen. Records which controller is attached and whether it is visible.
+     */
+    static final class FakeScreen implements GroupView.Screen {
+        LanController attached;boolean visible;int detaches,hides;final List<String> texts=new ArrayList<>();long epoch=7;
+        byte[] pixels;
+        public void attach(LanController controller){attached=controller;}
+        public void detach(){attached=null;detaches++;}
+        public void setVisible(boolean value){visible=value;}
+        public void render(LanController.Status status){texts.add(status.text);}
+        public void qr(byte[] value){pixels=value;}
+        public void hideSensitive(){hides++;}
+        public long screenEpoch(){return epoch;}
+        public boolean foreground(){return visible;}
+    }
+    private static LanController.Status status(String text){
+        return new LanController.Status(text,true,true,false,false,false,false,false,false,50000,false,false);
+    }
+
+    @Test public void groupViewAttachesTheSecondScreenOnlyWhileTheSecondGroupExists()throws Exception {
+        populate(0);
+        var a=harness();
+        var first=new FakeScreen();var second=new FakeScreen();
+        var view=new GroupView(first,second);
+        GroupView.Proxy[] made={null};
+        LanGroups.Controllers bound=slot->{var proxy=view.proxy();made[0]=proxy;var controller=controllers.open(slot);view.bind(controller,proxy);return controller;};
+        var groups=new LanGroups(a.controller,slots,bound,work,Runnable::run);
+        groups.start();drainAll();
+        view.shown(true);view.refresh(groups);
+        var choices=view.choices();
+        assertFalse(choices.second);assertTrue(choices.add);assertFalse(choices.remove);assertEquals(0,choices.selected);
+        assertTrue(first.visible);assertFalse(second.visible);
+        // 2 つ目を選ぶことはできない（まだ無い）。
+        // The second cannot be selected yet (it does not exist).
+        view.select(1);assertEquals(0,view.choices().selected);
+        // 足すと、2 つ目の画面に結ばれ、足した直後はその画面へ切り替わる。結ぶ前の表示は結んだときに出す。
+        // After adding, the second screen is attached and selected right away. A render from before attaching is shown on attach.
+        view.adding();groups.add();drainAll();
+        made[0].render(status("before"));
+        assertTrue(second.texts.isEmpty());
+        view.refresh(groups);
+        assertSame(groups.controller(1),second.attached);
+        assertEquals(List.of("before"),second.texts);
+        choices=view.choices();
+        assertTrue(choices.second);assertFalse(choices.add);assertTrue(choices.remove);assertEquals(1,choices.selected);
+        assertFalse(first.visible);assertTrue(second.visible);
+        assertEquals(7,made[0].screenEpoch());assertTrue(made[0].foreground());
+        view.select(0);assertTrue(first.visible);assertFalse(second.visible);
+        // 画面を閉じると、どちらも見えなくなる。
+        // Closing the pane hides both.
+        view.shown(false);assertFalse(first.visible);assertFalse(second.visible);
+        view.shown(true);view.select(1);
+        // 消すと外れ、1 つ目へ戻る。古い制御の表示と QR は画面へ届かず、画素は消す。
+        // On erase it is detached and the first is selected again. Renders and QR codes from the old controller no longer reach the screen, and the pixels are wiped.
+        groups.remove(1);drainAll();view.refresh(groups);
+        assertNull(second.attached);assertEquals(1,second.detaches);
+        assertEquals(0,view.choices().selected);assertTrue(first.visible);assertFalse(second.visible);
+        assertFalse(view.choices().second);assertTrue(view.choices().add);
+        assertEquals(LanGroups.REMOVED,view.choices().notice);
+        made[0].render(status("late"));assertEquals(List.of("before"),second.texts);
+        byte[] pixels={1,2,3};made[0].qr(pixels);
+        assertNull(second.pixels);assertArrayEquals(new byte[3],pixels);
+        assertFalse(made[0].foreground());
+    }
+
+    @Test public void groupViewOffersOnlyTheSecondEraseWhileTheInventoryIsBroken()throws Exception {
+        populate(0);populate(1);
+        Files.write(root.resolve(GroupInventory.FILE),new byte[]{1,2,3});
+        var view=new GroupView(new FakeScreen(),new FakeScreen());
+        var groups=groups(harness());
+        groups.start();drainAll();view.refresh(groups);
+        var choices=view.choices();
+        assertFalse(choices.add);assertTrue(choices.remove);assertFalse(choices.second);
+        assertEquals(LanGroups.UNREADABLE,choices.notice);
+    }
+
+    @Test public void groupViewKeepsTheEraseForALeftoverSlotAndRefusesAddingWhenUnopenable()throws Exception {
+        populate(0);inventory.reserve();populate(1);
+        var view=new GroupView(new FakeScreen(),new FakeScreen());
+        // 起動で開けなかった 2 つ目: 足すのも消すのも出さない（起動し直しを頼む）。
+        // A second that failed to open at start: neither adding nor erasing is offered (a restart is asked).
+        LanGroups.Controllers failing=slot->{throw new IllegalStateException("private detail");};
+        var groups=new LanGroups(harness().controller,slots,failing,work,Runnable::run);
+        groups.start();drainAll();view.refresh(groups);
+        assertFalse(view.choices().add);assertFalse(view.choices().remove);
+        assertEquals(LanGroups.UNOPENABLE,view.choices().notice);
+    }
+
+    @Test public void groupViewKeepsOfferingEraseAfterAFailedRemoval()throws Exception {
+        populate(0);inventory.reserve();populate(1);
+        var view=new GroupView(new FakeScreen(),new FakeScreen());
+        var groups=groups(harness());
+        groups.start();drainAll();
+        beforeRemove=()->{throw new IllegalStateException("private detail");};
+        groups.remove(1);drainAll();view.refresh(groups);
+        assertTrue(groups.leftover());
+        assertFalse(view.choices().second);assertTrue(view.choices().remove);assertFalse(view.choices().add);
+        assertEquals(LanGroups.REMOVE_FAILED,view.choices().notice);
+    }
+
+    @Test public void initialShareCoversTheFirstGroupStartingBeforeRecovery()throws Exception {
+        // 1 つ目は立ち直りより先に同期を始める。起動のときに目録にある枠の数を先に渡し、立ち直りのあとで動いている数に直す。
+        // The first group starts sync before recovery. The number of listed slots is passed at start and becomes the running count after recovery.
+        populate(0);
+        Files.write(root.resolve(GroupInventory.FILE),new byte[]{1,2,3});
+        var groups=new LanGroups(harness().controller,slots,controllers,work,Runnable::run,2);
+        assertEquals(2,groups.share());
+        groups.start();drainAll();
+        // 目録が読めず 2 つ目を開かなかったので、1 つ分に戻る。
+        // The inventory was unreadable and the second did not open, so it goes back to one.
+        assertEquals(1,groups.share());
+        assertEquals(1,new LanGroups(harness().controller,slots,controllers,work,Runnable::run,0).share());
+    }
+
+    @Test public void productWiringGivesEachGroupItsOwnHubPortAndErasingTheSecondKeepsTheFirst()throws Exception {
+        // 段 4 の組み込み: 2 つ目の制御にはハブの 2 つ目の口を渡す。2 つ目を消しても、1 つ目の口と本物の口は動いたまま。
+        // Stage 4 wiring: the second controller gets the hub's second port. Erasing the second keeps the first port and the real port running.
+        populate(0);
+        var real=new CotHubTest.Real();var hub=new CotHub(real);
+        Map<Integer,CotPort> ports=new HashMap<>();
+        CotPort firstPort=hub.port(0);ports.put(0,firstPort);
+        var a=new LanControllerHarness(null,firstPort);harnesses.add(a);
+        LanGroups.Controllers wired=slot->{
+            CotPort port=hub.port(slot.index);ports.put(slot.index,port);
+            var harness=new LanControllerHarness(null,port);harnesses.add(harness);opened.put(slot.index,harness);return harness.controller;
+        };
+        var groups=new LanGroups(a.controller,slots,wired,work,Runnable::run);
+        groups.start();drainAll();
+        a.create();
+        groups.add();drainAll();
+        var b=opened.get(1);
+        b.create();drainAll();
+        assertEquals(1,real.starts);
+        assertTrue(ports.get(0).ready());assertTrue(ports.get(1).ready());
+        // 始める前の stop（今までと同じく、始めていなくても呼ぶ）は数えない。消去のあとに本物の口を止めないことを確かめる。
+        // Stops before starting (called even when not started, as before) are not counted; this checks that erasing does not stop the real port.
+        int stopsBefore=real.stops;
+        groups.remove(1);drainAll();
+        assertNull(groups.controller(1));
+        assertFalse(ports.get(1).ready());
+        assertTrue(ports.get(0).ready());assertTrue(real.active);assertEquals(stopsBefore,real.stops);
+        assertTrue(a.ui.last.running);
+    }
 }

@@ -48,6 +48,16 @@ final class LanRuntime {
         LanGroup load(Clock clock)throws Exception;
         void save(LanGroup group)throws Exception;
         io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncSpill openSpill(LanGroup group)throws Exception;
+        /**
+         * 動いているグループの数で分けた退避を開く（9 章の 39 b）。既定は分けずに開く。
+         * <p>
+         * Opens the spill split by the number of running groups (chapter 9 item 39 b). By default it opens without splitting.
+         * @param group そのグループ。The group.
+         * @param share 動いているグループの数。The number of running groups.
+         * @return 退避。The spill.
+         * @throws Exception 開けないとき。When it cannot be opened.
+         */
+        default io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncSpill openSpill(LanGroup group,int share)throws Exception{return openSpill(group);}
         SyncState loadSync(LanGroup group)throws Exception;
         void saveSync(LanGroup group,SyncState snapshot)throws Exception;
         default byte[] loadSyncEncoded(LanGroup group)throws Exception{return loadSync(group).encode();}
@@ -104,6 +114,12 @@ final class LanRuntime {
     final Qr qr;
     final CotPort cot;
     final SyncLimits syncLimits;
+    /**
+     * 動いているグループの数（メモリの上限を分ける数。9 章の 39 b）。製品は LanGroups の数を、試験は決まった数を渡す。既定は 1。
+     * <p>
+     * The number of running groups (the divisor for memory limits; chapter 9 item 39 b). The product passes LanGroups' count; tests pass a fixed one. Defaults to 1.
+     */
+    final IntSupplier groupShare;
     /** DHT の公開のばらつき（0〜5 分）を引く乱数。製品は random と同じものを渡す（試験だけが決まった値を渡す）。 */
     final Random dhtJitter;
     LanRuntime(Stores stores,NetworkFactory network,Tasks worker,Consumer<Runnable> main,Consumer<String> log,
@@ -124,6 +140,12 @@ final class LanRuntime {
     }
     LanRuntime(Stores stores,NetworkFactory network,Tasks worker,Consumer<Runnable> main,Consumer<String> log,
                Runnable selfCheck,Clock clock,LongSupplier nanos,SecureRandom random,Qr qr,CotPort cot,SyncLimits syncLimits,Random dhtJitter){
+        this(stores,network,worker,main,log,selfCheck,clock,nanos,random,qr,cot,syncLimits,dhtJitter,()->1);
+    }
+    LanRuntime(Stores stores,NetworkFactory network,Tasks worker,Consumer<Runnable> main,Consumer<String> log,
+               Runnable selfCheck,Clock clock,LongSupplier nanos,SecureRandom random,Qr qr,CotPort cot,SyncLimits syncLimits,Random dhtJitter,
+               IntSupplier groupShare){
+        this.groupShare=Objects.requireNonNull(groupShare);
         this.dhtJitter=Objects.requireNonNull(dhtJitter);
         this.syncLimits=syncLimits;
         this.cot=cot;

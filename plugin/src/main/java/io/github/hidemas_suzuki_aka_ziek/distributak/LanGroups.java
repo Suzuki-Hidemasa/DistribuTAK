@@ -93,6 +93,12 @@ final class LanGroups implements AutoCloseable {
     private volatile Map<Integer,LanController> view;
     private volatile String notice;
     private volatile boolean broken;
+    // 動いているグループの数（開いている途中の枠を含む。メモリの上限を分ける数。9 章の 39 b）。
+    // The number of running groups (including a slot being opened; the divisor for memory limits, chapter 9 item 39 b).
+    private volatile int share=1;
+    // 画面のための写し: 外し損ねた枠があるか・消去の途中か。
+    // Copies for the screen: whether a slot failed to be removed, and whether an erase is in progress.
+    private volatile boolean leftoverView,removingView;
     private boolean started,recovered,removing,closed;
     // 止め損ねて消去したあと。次の起動まで足すのを断る（古い通信が残っているかもしれないため）。
     // After an erase whose stop failed. Adding is refused until the next start (the old network may still be alive).
@@ -109,9 +115,21 @@ final class LanGroups implements AutoCloseable {
      * @param slots 目録と枠の保存の口。The inventory and slot storage operations.
      * @param controllers 枠に結んだ制御を作る口。Builds a controller bound to a slot.
      * @param worker 立ち直り・足す・外すを走らせる作業スレッド。The worker for recovery, adding and removing.
-     * @param main 画面のスレッドへ、状態が変わったかもしれないことを知らせる口。いまは空の仕事を積むだけで、画面が読み直すのは段 4。Signals the screen thread that the state may have changed. For now it only queues an empty task; the screen rereading it is stage 4.
+     * @param main 画面のスレッドへ、状態が変わったかもしれないことを知らせる口。空の仕事を積む。製品は、その仕事のあとで画面が読み直す（GroupView.refresh）。Signals the screen thread that the state may have changed by queuing an empty task. In the product, the screen rereads after that task (GroupView.refresh).
      */
     LanGroups(LanController first,Slots slots,Controllers controllers,LanRuntime.Tasks worker,Consumer<Runnable> main) {
+        this(first,slots,controllers,worker,main,1);
+    }
+    /**
+     * 起動のときの、メモリの上限を分ける数を先に決めて作る（9 章の 39 b）。1 つ目の制御は立ち直りより先に同期を始めるので、目録にある枠の数を先に渡す。
+     * 立ち直りが済んだら、動いているグループの数に直す。
+     * <p>
+     * Builds with the divisor for memory limits decided up front (chapter 9 item 39 b). The first controller starts sync before recovery, so the number of listed slots is passed first.
+     * After recovery it becomes the number of running groups.
+     * @param initialShare 起動のときの数（目録にある枠の数）。The count at start (the number of listed slots).
+     */
+    LanGroups(LanController first,Slots slots,Controllers controllers,LanRuntime.Tasks worker,Consumer<Runnable> main,int initialShare) {
+        share=GroupBudget.share(initialShare);
         this.slots=Objects.requireNonNull(slots);this.controllers=Objects.requireNonNull(controllers);
         this.worker=Objects.requireNonNull(worker);this.main=Objects.requireNonNull(main);
         running.put(0,Objects.requireNonNull(first));
@@ -141,6 +159,11 @@ final class LanGroups implements AutoCloseable {
             notice=UNOPENABLE;return;
         }
         recovered=true;
+        // 開く前に、目録にある枠の数をメモリの上限を分ける数にする（開いた制御が分けた値で同期を始めるように）。
+        // Before opening, the number of listed slots becomes the divisor for memory limits (so the opened controllers start sync with the split values).
+        int expected=1;
+        for(int index:listed)if(index!=0)expected++;
+        share=expected;
         for(int index:listed) {
             if(index==0)continue;
             try{open(slots.slot(index));}
@@ -171,6 +194,9 @@ final class LanGroups implements AutoCloseable {
         GroupSlot slot;
         try{slot=slots.add();}
         catch(Exception|LinkageError e){notice=ADD_REFUSED;return;}
+        // 開いている途中の枠も数に入れる。
+        // The slot being opened counts too.
+        share=running.size()+1;
         try{open(slot);notice=null;}
         catch(Exception|LinkageError e) {
             // 制御を作れなかった枠は、すぐに外す（残っても次の起動の立ち直りで外れる）。
@@ -260,6 +286,24 @@ final class LanGroups implements AutoCloseable {
      * Whether the inventory is unreadable and only erasing the second group is offered.
      */
     boolean broken(){return broken;}
+    /**
+     * 動いているグループの数（開いている途中の枠を含む）。メモリの上限を分けるのに使う（9 章の 39 b）。
+     * <p>
+     * The number of running groups (including a slot being opened). Used to split the memory limits (chapter 9 item 39 b).
+     */
+    int share(){return share;}
+    /**
+     * 消去のために止めて捨てたが、外せなかった枠があるか（消去を押し直せる）。
+     * <p>
+     * Whether a slot was stopped and dropped for erasing but could not be removed (erase can be pressed again).
+     */
+    boolean leftover(){return leftoverView;}
+    /**
+     * 2 つ目の消去の途中か。
+     * <p>
+     * Whether erasing the second group is in progress.
+     */
+    boolean removing(){return removingView;}
 
     /**
      * すべてのグループの制御と作業スレッドを閉じる。
@@ -276,7 +320,11 @@ final class LanGroups implements AutoCloseable {
             worker.execute(()->{
                 if(closed)return;
                 try{task.run();}
-                finally{view=Collections.unmodifiableMap(new TreeMap<>(running));main.accept(()->{});}
+                finally{
+                    view=Collections.unmodifiableMap(new TreeMap<>(running));
+                    share=Math.max(1,running.size());leftoverView=!leftover.isEmpty();removingView=removing;
+                    main.accept(()->{});
+                }
             });
         }catch(RejectedExecutionException ignored) {
             // 閉じたあとの操作は何もしない。

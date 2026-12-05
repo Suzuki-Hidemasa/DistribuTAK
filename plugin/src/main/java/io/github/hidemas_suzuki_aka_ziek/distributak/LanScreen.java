@@ -15,7 +15,7 @@ import java.util.Arrays;
 import io.github.hidemas_suzuki_aka_ziek.distributak.core.*;
 
 /** 秘密のDialogと公開状態のPaneの内容。 */
-final class LanScreen implements LanController.Ui,AutoCloseable {
+final class LanScreen implements GroupView.Screen,AutoCloseable {
     final LinearLayout root;
     private final Context context;
     private final Activity activity;
@@ -43,6 +43,10 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
     private boolean resumed;
     private LanController.Ticket permissionTicket;
     private LanController.Status last;
+    // 消去のボタンの代わりの動き（2 つ目のグループでは枠ごと外す。04 §8.4）。null なら今の消去。
+    // A replacement action for the erase button (the second group removes its whole slot; 04 §8.4). Null means the current erase.
+    private Runnable eraseAction;
+    private String eraseTitle,eraseMessage;
     private final Application.ActivityLifecycleCallbacks lifecycle=new Application.ActivityLifecycleCallbacks(){
         public void onActivityCreated(Activity a,Bundle b){}
         public void onActivityStarted(Activity a){}
@@ -100,12 +104,39 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
             try{int value=Integer.parseInt(port.getText().toString());LanSupport.port(value,new java.util.Random());controller.setPort(value);}
             catch(RuntimeException e){Toast.makeText(context,"49152〜65535の番号を入れてください",Toast.LENGTH_SHORT).show();}
         });
-        erase=button("消去",()->new AlertDialog.Builder(context).setTitle("鍵と所属を消去します")
+        erase=button("消去",()->{
+            Runnable action=eraseAction;
+            if(action!=null){
+                new AlertDialog.Builder(context).setTitle(eraseTitle).setMessage(eraseMessage)
+                        .setNegativeButton("戻る",null).setPositiveButton("消去",(dialog,which)->runMain(()->{hideSensitive();action.run();})).show();
+                return;
+            }
+            new AlertDialog.Builder(context).setTitle("鍵と所属を消去します")
                 .setMessage("通信を止め、鍵とグループの記録を消します。消去後は別のグループを作るか、新しい招待を読んでください。")
-                .setNegativeButton("戻る",null).setPositiveButton("消去",(dialog,which)->runMain(()->{hideSensitive();controller.erase();})).show());
+                .setNegativeButton("戻る",null).setPositiveButton("消去",(dialog,which)->runMain(()->{hideSensitive();controller.erase();})).show();
+        });
         if(activity!=null){activity.getApplication().registerActivityLifecycleCallbacks(lifecycle);activity.getWindow().getDecorView().addOnLayoutChangeListener(windowLayout);}
     }
-    void attach(LanController controller){this.controller=controller;}
+    @Override public void attach(LanController controller){this.controller=controller;}
+    /**
+     * 制御から外す。秘密の窓を閉じ、ボタンを押せないようにする（2 つ目のグループを消去したとき。04 §8.4）。
+     * <p>
+     * Detaches from the controller, closes secure windows and disables the buttons (when the second group is erased; 04 §8.4).
+     */
+    @Override public void detach(){
+        hideSensitive();controller=null;
+        render(new LanController.Status("",false,false,false,false,true,false,false,false,0,false,false));
+        last=null;
+    }
+    /**
+     * 消去のボタンの動きを差し替える（2 つ目のグループは LanGroups.remove で枠ごと外す。04 §8.4）。
+     * <p>
+     * Replaces the erase button's action (the second group removes its whole slot through LanGroups.remove; 04 §8.4).
+     * @param title 確かめる窓の題。The confirmation title.
+     * @param message 確かめる窓の文。The confirmation text.
+     * @param action 消去を確かめたときの動き。The action after confirming.
+     */
+    void eraseWith(String title,String message,Runnable action){eraseTitle=title;eraseMessage=message;eraseAction=action;}
     private void runMain(Runnable action){if(controller!=null)controller.runMain(action);else action.run();}
     private void postMain(Runnable action){main.post(()->runMain(action));}
     private void laterMain(Runnable action,long delay){main.postDelayed(()->runMain(action),delay);}
@@ -319,7 +350,13 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
         }),status);
         laterMain(()->{if(epoch==sensitiveGeneration)hideSensitive();},60_000);
     }
-    void setVisible(boolean visible){this.visible=visible;if(!visible)hideSensitive();}
+    @Override public void setVisible(boolean visible){
+        this.visible=visible;
+        // 選んでいないグループの画面は隠す（隠すと秘密の窓も閉じる）。
+        // The screen of an unselected group is hidden (hiding also closes secure windows).
+        root.setVisibility(visible?View.VISIBLE:View.GONE);
+        if(!visible)hideSensitive();
+    }
     @Override public void hideSensitive() {
         if(managementConfirmation!=null){hideManagementConfirmation();if(controller!=null)controller.cancelManagement();}
         sensitiveGeneration++;permissionPending=false;permissionTicket=null;clearSensitive();
