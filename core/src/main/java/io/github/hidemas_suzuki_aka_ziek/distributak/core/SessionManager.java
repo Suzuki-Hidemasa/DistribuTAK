@@ -162,6 +162,22 @@ public final class SessionManager implements AutoCloseable {
     /** groupSize は自分を含めた上限（2〜65536）。通常は256。 */
     public SessionManager(AdminState admin,AdminRecords.Record localCertificate,byte[] localSecret,byte[] groupKey,
                           long groupKeyVersion,Clock clock,LongSupplier monotonicNanos,int groupSize) {
+        this(admin,localCertificate,localSecret,groupKey,groupKeyVersion,clock,monotonicNanos,groupSize,null);
+    }
+    /**
+     * 前の管理から握手の時刻を引き継いで作る（DTAK-35。04 §3.4）。
+     * 新しい管理が握手に書く時刻は、previousTimestamp より必ず後になる。壁時計が戻っていても、
+     * 相手が前に受け入れた 1 通目の時刻以下にならない。メモリだけの値で、保存しない。
+     * <p>
+     * Creates a manager that carries over handshake timestamps from the previous manager (DTAK-35; 04 §3.4).
+     * Timestamps the new manager writes into handshakes are always after previousTimestamp. Even when the wall clock
+     * has gone back, they are not at or before the first-message timestamp the peer accepted before. The value lives
+     * only in memory and is not saved.
+     *
+     * @param previousTimestamp 前の管理の {@link #lastTimestamp()}。なければ null。The previous manager's {@link #lastTimestamp()}, or null if none.
+     */
+    public SessionManager(AdminState admin,AdminRecords.Record localCertificate,byte[] localSecret,byte[] groupKey,
+                          long groupKeyVersion,Clock clock,LongSupplier monotonicNanos,int groupSize,Instant previousTimestamp) {
         Crypto.length(localSecret,32);Crypto.length(groupKey,32);
         admin.checkRestoredGroupKey(groupKey,groupKeyVersion);
         if(groupKeyVersion<0 || groupSize<2 || groupSize>65536) throw new IllegalArgumentException("鍵の版か台数の上限が違います");
@@ -170,7 +186,20 @@ public final class SessionManager implements AutoCloseable {
         group=localCertificate.group();localId=Crypto.blake2s(localCertificate.field(0));
         this.localCertificate=localCertificate;this.localSecret=localSecret.clone();psk=groupKey.clone();version=groupKeyVersion;maxPeers=groupSize-1;
         if(localCertificate.format()==2)admin.forgetLegacyCertificate(localCertificate.field(0));
+        // 引き継いだ時刻を下限にする。nextTimestamp はこれより後の時刻だけを出す（04 §3.4）。
+        // Use the carried-over timestamp as the lower bound. nextTimestamp only issues times after it (04 §3.4).
+        lastTimestamp=previousTimestamp;
     }
+    /**
+     * この管理が握手に書いた最後の時刻（1 通目・2 通目の両方）。まだ書いていなければ、引き継いだ時刻か null。
+     * 閉じたあとも読める。次の管理へ渡すための値で、ログに出さない。
+     * <p>
+     * The last timestamp this manager wrote into a handshake (both first and second messages). If it has not written one yet,
+     * the carried-over timestamp or null. It can be read after close. The value is for passing to the next manager and is not logged.
+     *
+     * @return 最後の時刻か null。The last timestamp, or null.
+     */
+    public synchronized Instant lastTimestamp() { return lastTimestamp; }
     private static String key(byte[] bytes) { return Hex.toHexString(bytes); }
     private static byte[] identity(AdminRecords.Record cert) { return Crypto.blake2s(cert.field(0)); }
     private void open() { if(closed) throw new IllegalStateException("セッションの管理は閉じています"); }
