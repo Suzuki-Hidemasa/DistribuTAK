@@ -28,13 +28,18 @@ public class CotHubTest {
         CotFence fence=new CotFence();
         Listener listener;Consumer<Runnable> guarded;
         Set<String> saved=Set.of();boolean active;int starts,stops,polls,reconnects,captureSavedCalls;
+        // 試験で失敗を起こす印。AndroidCotPort.start と同じく、使用中にしたあとで投げる。
+        // Flags that make the stub fail in tests. Like AndroidCotPort.start, it throws after becoming active.
+        boolean failStartAfterActive,failSaved;
         final List<CotRecord> accepted=new ArrayList<>();
         public String selfUid(){return "self";}
         public void start(Listener listener,Consumer<Runnable> guardedMain){
             if(active)throw new IllegalStateException("同期の口は使用中です");
-            this.listener=listener;guarded=guardedMain;active=true;starts++;fence=new CotFence();fence.saved(saved);fence.begin(0);fence.registered(true,0);listener.captureStarted();
+            this.listener=listener;guarded=guardedMain;active=true;starts++;
+            if(failStartAfterActive)throw new IllegalStateException("柵を登録できません");
+            fence=new CotFence();fence.saved(saved);fence.begin(0);fence.registered(true,0);listener.captureStarted();
         }
-        public void saved(Set<String> received){saved=Set.copyOf(received);fence.saved(saved);}
+        public void saved(Set<String> received){if(failSaved)throw new IllegalArgumentException("柵の記録が上限です");saved=Set.copyOf(received);fence.saved(saved);}
         public void captureSaved(SyncState state){captureSavedCalls++;}
         public void reconnected(){reconnects++;}
         public void accept(CotRecord record){assertTrue(fence.contains(record.uid()));accepted.add(record);}
@@ -52,11 +57,11 @@ public class CotHubTest {
      */
     static final class Group implements CotPort.Listener {
         final List<String> positions=new ArrayList<>(),externals=new ArrayList<>(),failures=new ArrayList<>();
-        final Set<String> marked=new HashSet<>();int captureStarts;RuntimeException throwOnPosition;
+        final Set<String> marked=new HashSet<>();int captureStarts;RuntimeException throwOnPosition,throwOnMarked;
         public void captureStarted(){captureStarts++;}
         public void position(String uid,byte[] xml){if(throwOnPosition!=null)throw throwOnPosition;positions.add(uid);}
         public void external(String uid){externals.add(uid);}
-        public boolean externalMarked(String uid){return marked.contains(uid);}
+        public boolean externalMarked(String uid){if(throwOnMarked!=null)throw throwOnMarked;return marked.contains(uid);}
         // LanController.runMain と同じく、例外を受け止めてそのグループだけを止める。
         // Like LanController.runMain, it catches exceptions and stops only this group.
         final Consumer<Runnable> guarded=action->{try{action.run();}catch(RuntimeException e){failures.add(e.getMessage());}};
@@ -236,5 +241,74 @@ public class CotHubTest {
             assertTrue(real.active);assertFalse(real.blocks("peer-a"));assertTrue(nodeB.ui.last.running);
         }
         assertFalse(real.active);
+    }
+
+    @Test public void ownUidReceivedFromAnyGroupIsPassedToNoGroup(){
+        // AC#1: 自分の uid でも、どれかのグループから受けた物なら、どのグループへも位置として渡さない（受けた物を自分の位置として送り直さない）。
+        // AC#1: even the own uid is passed to no group as a position if some group received it (a received object is never resent as the own position).
+        var real=new Real();var hub=new CotHub(real);var a=hub.port(0);var b=hub.port(1);var groupA=new Group();var groupB=new Group();
+        a.saved(Set.of("self"));a.start(groupA,groupA.guarded);b.saved(Set.of());b.start(groupB,groupB.guarded);
+        real.listener.position("self",xml("self",false));
+        assertTrue(groupA.positions.isEmpty());assertTrue(groupB.positions.isEmpty());
+        // A が止まって柵から外れたら、また B へ渡す。
+        // Once A stops and leaves the fence, it is passed to B again.
+        a.stop();real.listener.position("self",xml("self",false));
+        assertTrue(groupA.positions.isEmpty());assertEquals(List.of("self"),groupB.positions);
+    }
+
+    @Test public void failedFirstStartStopsTheRealPortSoTheOtherGroupCanStart(){
+        // 本物の口が使用中にしたあとで投げても、巻き戻しで止める。失敗したグループの stop が main に届く前に、もう片方が始められる。
+        // Even if the real port throws after becoming active, the rollback stops it. The other group can start before the failed group's stop reaches main.
+        var real=new Real();var hub=new CotHub(real);var a=hub.port(0);var b=hub.port(1);var groupA=new Group();var groupB=new Group();
+        a.saved(Set.of("x"));real.failStartAfterActive=true;
+        assertThrows(IllegalStateException.class,()->a.start(groupA,groupA.guarded));
+        assertFalse(real.active);assertEquals(1,real.stops);assertFalse(a.ready());
+        real.failStartAfterActive=false;
+        b.saved(Set.of("y"));b.start(groupB,groupB.guarded);
+        assertTrue(real.active);assertEquals(2,real.starts);assertEquals(Set.of("y"),real.saved);assertEquals(1,groupB.captureStarts);
+        // 遅れて届いた失敗したグループの stop は、動いている本物の口を止めない。
+        // The failed group's late stop does not stop the running real port.
+        a.stop();assertTrue(real.active);assertEquals(1,real.stops);assertEquals(Set.of("y"),real.saved);assertTrue(b.ready());
+    }
+
+    @Test public void stoppingAPortThatNeverStartedLeavesTheOtherGroupRunning(){
+        var real=new Real();var hub=new CotHub(real);var a=hub.port(0);var b=hub.port(1);var groupB=new Group();
+        b.saved(Set.of("y"));b.start(groupB,groupB.guarded);
+        a.saved(Set.of("x"));a.stop();
+        assertTrue(real.active);assertEquals(0,real.stops);assertEquals(Set.of("y"),real.saved);assertTrue(b.ready());
+        real.listener.position("self",xml("self",false));assertEquals(List.of("self"),groupB.positions);
+    }
+
+    @Test public void twoPortsForTheSameSlotCannotRunAtTheSameTime(){
+        var real=new Real();var hub=new CotHub(real);var first=hub.port(0);var second=hub.port(0);var group1=new Group();var group2=new Group();
+        first.saved(Set.of("x"));first.start(group1,group1.guarded);
+        second.saved(Set.of("y"));
+        assertThrows(IllegalStateException.class,()->second.start(group2,group2.guarded));
+        assertEquals(Set.of("x"),real.saved);assertTrue(real.active);assertFalse(second.ready());
+        real.listener.position("self",xml("self",false));assertEquals(List.of("self"),group1.positions);assertTrue(group2.positions.isEmpty());
+        // 古い口を止めたら、同じ枠の新しい口を始められる。
+        // After the old port stops, a new port for the same slot can start.
+        first.stop();second.start(group2,group2.guarded);assertEquals(Set.of("y"),real.saved);
+    }
+
+    @Test public void failedFenceSaveLeavesTheHubAndTheFenceUnchanged(){
+        // 本物の口の保存が投げたら、ハブの和もそのグループの受けた集合も変えない（ハブと柵が食い違わない）。
+        // If the real port's save throws, neither the hub's union nor the group's received set changes (the hub and the fence never disagree).
+        var real=new Real();var hub=new CotHub(real);var a=hub.port(0);var groupA=new Group();
+        a.saved(Set.of("x"));a.start(groupA,groupA.guarded);
+        real.failSaved=true;
+        assertThrows(IllegalArgumentException.class,()->a.saved(Set.of("x","z")));
+        assertEquals(Set.of("x"),real.saved);
+        real.listener.external("z");assertEquals(List.of("z"),groupA.externals);
+        a.accept(record("z",false));assertTrue(real.accepted.isEmpty());
+        a.accept(record("x",false));assertEquals(1,real.accepted.size());
+    }
+
+    @Test public void failureWhileAskingOneGroupForItsExternalMarkStopsOnlyThatGroup(){
+        var real=new Real();var hub=new CotHub(real);var a=hub.port(0);var b=hub.port(1);var groupA=new Group();var groupB=new Group();
+        a.saved(Set.of());a.start(groupA,groupA.guarded);b.saved(Set.of());b.start(groupB,groupB.guarded);
+        groupA.throwOnMarked=new IllegalStateException("a");groupB.marked.add("m");
+        assertTrue(real.listener.externalMarked("m"));
+        assertEquals(List.of("a"),groupA.failures);assertTrue(groupB.failures.isEmpty());
     }
 }
