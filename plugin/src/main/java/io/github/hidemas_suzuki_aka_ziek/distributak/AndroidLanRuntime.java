@@ -14,6 +14,14 @@ import io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncLimits;
 final class AndroidLanRuntime {
     private AndroidLanRuntime(){}
     static LanController create(Context context,LanController.Ui ui,Runnable loaderCheck,MapView map){
+        return create(context,ui,loaderCheck,map,GroupSlot.of(context.getApplicationContext().getNoBackupFilesDir(),0));
+    }
+    /**
+     * 1 つのグループの枠に結んだ制御を作る。保存はその枠だけを開く（04 §8.4）。いまは 1 つ目の枠だけで呼ぶ。
+     * <p>
+     * Builds a controller bound to one group slot. Only that slot's store is opened (04 §8.4). For now it is called only with the first slot.
+     */
+    static LanController create(Context context,LanController.Ui ui,Runnable loaderCheck,MapView map,GroupSlot slot){
         Context host=context.getApplicationContext();Handler main=new Handler(Looper.getMainLooper());
         var executor=Executors.newSingleThreadScheduledExecutor(r->new Thread(r,"distributak-lan"));
         var tasks=new LanRuntime.Tasks(){
@@ -22,10 +30,9 @@ final class AndroidLanRuntime {
             public void repeatSync(Runnable task){executor.scheduleAtFixedRate(task,250,250,TimeUnit.MILLISECONDS);}
             public void close(){executor.shutdown();}
         };
-        var stores=new LanRuntime.Stores(){
-            public LanRuntime.Storage open()throws Exception{return new AndroidStateStore(host);}
-            public LanRuntime.Storage erase(Runnable stop,Runnable wipe)throws Exception{return AndroidStateStore.erase(host,stop,wipe);}
-        };
+        // 保存の口はこの枠だけに結ぶ。
+        // The store interface is bound to this slot only.
+        var stores=new GroupStores(slot,opened->new AndroidStateStore(host,opened),(first,stop,wipe)->AndroidStateStore.erase(host,first,stop,wipe));
         return new LanController(ui,new LanRuntime(stores,changed->new WifiLan(host,changed),tasks,main::post,
                 fixed->Log.i(LanController.TAG,fixed),loaderCheck,Clock.systemUTC(),AndroidClocks.MONOTONIC_NANOS,new SecureRandom(),InvitationQr::encode,
                 new AndroidCotPort(map,Clock.systemUTC(),AndroidClocks.MONOTONIC_NANOS),SyncLimits.forHeap(Runtime.getRuntime().maxMemory())));
