@@ -219,9 +219,9 @@ final class LanController implements AutoCloseable {
     // OFFER_WAIT の期限が切れたときの固定文（04 §4.5）。
     // Fixed text shown when the OFFER_WAIT deadline passes (04 §4.5).
     static final String OFFER_EXPIRED="相手の確認が届かないため、操作を取り消しました。管理者にするを押してやり直してください";
-    // 保存の前に付与を取り消したときの固定文（04 §4.5、DTAK-31）。
-    // Fixed text shown when the grant is cancelled before storage (04 §4.5, DTAK-31).
-    static final String GRANT_CANCELLED="管理者の権限を受け取れなかったため、操作を取り消しました";
+    // 保存の前に付与を取り消したときの固定文（04 §4.5、DTAK-31）。付け直しの手順も案内する（DTAK-30）。
+    // Fixed text shown when the grant is cancelled before storage (04 §4.5, DTAK-31); it also guides the re-grant procedure (DTAK-30).
+    static final String GRANT_CANCELLED="管理者の権限を受け取れなかったため、操作を取り消しました。ほかの管理者に、管理者から外してから管理者にするを押し直してもらってください";
     private static final String RETRY_STOPPED="続けて3回失敗したため、自動のつなぎ直しを止めました。原因を直してから接続するを押してください";
     interface Action {void run()throws Exception;}
     LanController(Ui ui,LanRuntime runtime) {
