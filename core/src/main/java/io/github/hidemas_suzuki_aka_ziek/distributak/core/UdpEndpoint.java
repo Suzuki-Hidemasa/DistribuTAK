@@ -333,7 +333,41 @@ public final class UdpEndpoint implements AutoCloseable {
             } finally { sweepVolatile();stopIfSessionsClosed(); }
         }
     }
-    /** 発見で始めた宛先が、まだ検査待ちか。成功・失敗・期限切れ・同時開始で負けたあとは false。 */
+    /**
+     * 呼び出し元があきらめた、発見の口で始めた試みの未確認の項目を落とす（DTAK-33。04 §5.2）。番号・握手の鍵・番地の 3 つが、
+     * 始めたときの値と全部同じ未確認の項目だけを落とす。確立したセッション・保存した相手の握手・相手から始まった握手・ほかの宛先には触れない。
+     * 1 通目の時刻の記録は消さない。パケットは送らない。落としたら true。閉じたあと・合う項目がないときは false。例外の文に番地・鍵は出さない。
+     * <p>
+     * Drops the unconfirmed entry of an attempt started through the discovery entry that the caller has given up (DTAK-33, 04 §5.2). Only an unconfirmed
+     * entry whose id, handshake key and address all equal the values it was started with is dropped. Established sessions, a stored peer's handshake,
+     * handshakes started by the peer and other targets are not touched. The first-message timestamp record is kept. No packet is sent. Returns true if it
+     * dropped one, false after close or when no entry matches. Exception messages contain no address or key.
+     *
+     * @param nodeId 相手の番号。The peer id.
+     * @param handshakeKey 始めたときの握手の鍵。The handshake key it was started with.
+     * @param address 始めたときの番地。The address it was started with.
+     * @return 落としたら true。True if an entry was dropped.
+     */
+    public boolean abandonDiscovered(byte[] nodeId,byte[] handshakeKey,InetSocketAddress address) {
+        Crypto.length(nodeId,32);Crypto.length(handshakeKey,32);
+        InetSocketAddress target=EndpointAddress.normalize(Objects.requireNonNull(address));
+        synchronized(lock) {
+            if(closed||sessions==null) return false;
+            try {
+                InetSocketAddress mine=unconfirmed.get(key(nodeId));
+                if(mine==null||!EndpointAddress.same(mine,target)) return false;
+                // 核の未確認の項目（握手の鍵も同じもの）だけを落とす。表の相手の握手（begin の道）は、核に未確認の項目を持たない。
+                // Drop only the core's unconfirmed entry (with the same handshake key). A handshake with a peer in the table (the begin path) has no unconfirmed entry in the core.
+                return member().dropUnconfirmed(nodeId,handshakeKey);
+            } finally { sweepVolatile();stopIfSessionsClosed(); }
+        }
+    }
+    /**
+     * 発見で始めた宛先が、まだ検査待ちか。成功・失敗・期限切れ・同時開始で負けた・あきらめて落とした（abandonDiscovered）あとは false。
+     * <p>
+     * Whether a target started through discovery is still waiting for the checks. False after success, failure, expiry, losing a simultaneous
+     * start, or being dropped after giving up (abandonDiscovered).
+     */
     public boolean isDiscoveredPending(byte[] nodeId) {
         Crypto.length(nodeId,32);
         synchronized(lock) { return !closed&&unconfirmed.containsKey(key(nodeId)); }
@@ -755,8 +789,11 @@ public final class UdpEndpoint implements AutoCloseable {
         }
     }
     /**
-     * 核が候補を消した（検査の失敗・期限切れ・ネットワーク変更・同時開始で負け）宛先の番地と 1 通目の控えを片付ける。
+     * 核が候補を消した（検査の失敗・期限切れ・ネットワーク変更・同時開始で負け・abandonDiscovered）宛先の番地と 1 通目の控えを片付ける。
      * 既に表に入った相手の番地を持つ宛先は、握手の続きの間だけ残す。
+     * <p>
+     * Clears the address and first-message copy of targets whose candidate the core removed (check failure, expiry, network change, losing a
+     * simultaneous start, abandonDiscovered). A target holding the address of a peer already in the table is kept only while the handshake continues.
      */
     private void sweepUnconfirmed() {
         if(sessions==null||unconfirmed.isEmpty()) return;

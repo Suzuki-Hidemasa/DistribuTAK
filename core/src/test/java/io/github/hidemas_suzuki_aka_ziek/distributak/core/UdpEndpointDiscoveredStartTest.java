@@ -246,4 +246,139 @@ class UdpEndpointDiscoveredStartTest {
             assertTrue(a.endpoint.isDiscoveredPending(b.id)||a.endpoint.isEstablished(b.id));
         }
     }
+
+    // ---- DTAK-33: あきらめた試みの未確認の項目を落とす口（04 §5.2）----
+    // ---- DTAK-33: the entry that drops the unconfirmed entry of an abandoned attempt (04 §5.2) ----
+
+    /**
+     * 2 台のうち、握手の鍵が小さい方（同時開始で自分の試みを残す側）を先に並べる。
+     * <p>
+     * Puts first the one of the two whose handshake key is smaller (the side that keeps its own attempt on a simultaneous start).
+     */
+    private static UdpEndpointTest.Node[] lowerKeyFirst(UdpEndpointTest.Node x,UdpEndpointTest.Node y) {
+        return AdminRecords.compareBytes(handshakeKey(x),handshakeKey(y))<0?new UdpEndpointTest.Node[]{x,y}:new UdpEndpointTest.Node[]{y,x};
+    }
+    private static byte[] randomKey() {
+        byte[] secret=new byte[32];new java.security.SecureRandom().nextBytes(secret);
+        return Crypto.x25519Public(secret);
+    }
+
+    /**
+     * 偽の値（本物の身元・偽の握手の鍵・返事のない番地）で始めた試みを落とすと、本物の相手へ自分から始めてつながる。
+     * <p>
+     * After the attempt started with forged values (the real identity, a forged handshake key and an address with no reply) is dropped,
+     * starting toward the real peer from this side connects.
+     */
+    @Test void abandoningAForgedAttemptLetsTheRealPeerConnectFromThisSide() throws Exception {
+        try(var x=fixture.new Node(1,"127.0.0.1");var y=fixture.new Node(2,"127.0.0.1");var silent=fixture.new Node(3,"127.0.0.1")) {
+            var pair=lowerKeyFirst(x,y);var reader=pair[0];var real=pair[1];
+            reader.endpoint.allowDiscoveredReplies(source->true);
+            real.endpoint.allowDiscoveredReplies(source->true);
+            byte[] forgedKey=randomKey();
+            reader.endpoint.startDiscovered(real.id,forgedKey,silent.address());
+            assertTrue(reader.endpoint.isDiscoveredPending(real.id));
+            // 落とす前は、本物の番地・鍵では始められない（宛先が前と違う）。
+            // Before the drop, starting with the real address and key is refused (the target differs from before).
+            assertThrows(IllegalStateException.class,()->reader.endpoint.startDiscovered(real.id,handshakeKey(real),real.address()));
+            // 番地か握手の鍵が違えば落とさない。
+            // A different address or handshake key drops nothing.
+            assertFalse(reader.endpoint.abandonDiscovered(real.id,forgedKey,real.address()));
+            assertFalse(reader.endpoint.abandonDiscovered(real.id,handshakeKey(real),silent.address()));
+            assertTrue(reader.endpoint.isDiscoveredPending(real.id));
+            assertEquals(1,reader.sessions.unconfirmedCount());
+            assertTrue(reader.endpoint.abandonDiscovered(real.id,forgedKey,silent.address()));
+            assertFalse(reader.endpoint.isDiscoveredPending(real.id));
+            assertEquals(0,reader.sessions.unconfirmedCount());
+            assertFalse(reader.endpoint.abandonDiscovered(real.id,forgedKey,silent.address()));
+            reader.endpoint.startDiscovered(real.id,handshakeKey(real),real.address());
+            UdpEndpointTest.await(()->reader.endpoint.isEstablished(real.id)&&real.endpoint.isEstablished(reader.id));
+            assertEquals(real.address(),reader.endpoint.peerAddress(real.id));
+        }
+    }
+
+    /**
+     * 同じ形で落としたあと、本物の相手から始められてもつながる。読んだ側の握手の鍵を小さくして、落とさなければ相手の 1 通目を捨てる形にする。
+     * <p>
+     * After the same drop, a start from the real peer also connects. The reader's handshake key is the smaller one, so without the drop it would
+     * discard the peer's first message.
+     */
+    @Test void abandoningAForgedAttemptLetsTheRealPeerConnectFromItsSide() throws Exception {
+        try(var x=fixture.new Node(1,"127.0.0.1");var y=fixture.new Node(2,"127.0.0.1");var silent=fixture.new Node(3,"127.0.0.1")) {
+            var pair=lowerKeyFirst(x,y);var reader=pair[0];var real=pair[1];
+            reader.endpoint.allowDiscoveredReplies(source->true);
+            real.endpoint.allowDiscoveredReplies(source->true);
+            byte[] forgedKey=randomKey();
+            reader.endpoint.startDiscovered(real.id,forgedKey,silent.address());
+            reader.endpoint.abandonDiscovered(real.id,forgedKey,silent.address());
+            real.endpoint.startDiscovered(reader.id,handshakeKey(reader),reader.address());
+            UdpEndpointTest.await(()->reader.endpoint.isEstablished(real.id)&&real.endpoint.isEstablished(reader.id));
+            assertEquals(real.address(),reader.endpoint.peerAddress(real.id));
+        }
+    }
+
+    /**
+     * 落としたあとに届いた 2 通目は捨て、相手を表に入れない。
+     * <p>
+     * A second message that arrives after the drop is discarded and the peer is not added.
+     */
+    @Test void aSecondMessageAfterTheDropIsDiscarded() throws Exception {
+        try(var a=fixture.new Node(1,"127.0.0.1");var b=fixture.new Node(2,"127.0.0.1");var relay=new Relay(b.address())) {
+            a.endpoint.allowDiscoveredReplies(source->true);
+            b.endpoint.allowDiscoveredReplies(source->true);
+            a.endpoint.startDiscovered(b.id,handshakeKey(b),relay.address());
+            UdpEndpointTest.await(relay::heldAny);
+            assertTrue(a.endpoint.abandonDiscovered(b.id,handshakeKey(b),relay.address()));
+            long before=a.endpoint.rejectedPackets();
+            relay.release();
+            UdpEndpointTest.await(()->a.endpoint.rejectedPackets()>before);
+            assertFalse(a.endpoint.isEstablished(b.id));
+            assertFalse(a.sessions.hasPeer(b.id));
+            assertNull(a.endpoint.peerAddress(b.id));
+            assertEquals(0,a.sessions.unconfirmedCount());
+        }
+    }
+
+    /**
+     * 落とす口は、確立したセッション・保存した相手の握手・ほかの宛先の項目に触れない。落とした分の枠は空く。
+     * <p>
+     * The drop entry does not touch an established session, a stored peer's handshake or other targets' entries. The slot it frees can be used.
+     */
+    @Test void abandonTouchesOnlyTheMatchingUnconfirmedEntry() throws Exception {
+        List<UdpEndpointTest.Node> nodes=new ArrayList<>();
+        try(var a=fixture.new Node(1,"127.0.0.1");var b=fixture.new Node(2,"127.0.0.1");var known=fixture.new Node(3,"127.0.0.1")) {
+            a.endpoint.allowDiscoveredReplies(source->true);
+            b.endpoint.allowDiscoveredReplies(source->true);
+            // 確立した揮発の相手。
+            // An established volatile peer.
+            a.endpoint.startDiscovered(b.id,handshakeKey(b),b.address());
+            UdpEndpointTest.await(()->a.endpoint.isEstablished(b.id)&&b.endpoint.isEstablished(a.id));
+            assertFalse(a.endpoint.abandonDiscovered(b.id,handshakeKey(b),b.address()));
+            assertTrue(a.endpoint.isEstablished(b.id));
+            assertTrue(a.endpoint.send(b.id,new byte[]{3}));
+            assertArrayEquals(new byte[]{3},UdpEndpointTest.take(b));
+            // 保存した相手で、返事のない握手（既存の begin の道）。
+            // A stored peer with a handshake that gets no reply (the existing begin path).
+            a.link(known);
+            a.endpoint.startDiscovered(known.id,handshakeKey(known),known.address());
+            assertTrue(a.sessions.isHandshaking(known.id));
+            assertFalse(a.endpoint.abandonDiscovered(known.id,handshakeKey(known),known.address()));
+            assertTrue(a.sessions.isHandshaking(known.id));
+            assertEquals(1,a.endpoint.knownPeers().size());
+            // 未確認の枠を 8 件埋め、1 件だけ落とすと、ほかの 7 件は残り、9 件目を始められる。
+            // Fill the 8 unconfirmed slots and drop one: the other 7 stay and a ninth can start.
+            for(int n=10;n<=18;n++)nodes.add(fixture.new Node(n,"127.0.0.1"));
+            for(int i=0;i<8;i++)a.endpoint.startDiscovered(nodes.get(i).id,handshakeKey(nodes.get(i)),nodes.get(i).address());
+            assertEquals(8,a.sessions.unconfirmedCount());
+            var ninth=nodes.get(8);
+            assertThrows(IllegalStateException.class,()->a.endpoint.startDiscovered(ninth.id,handshakeKey(ninth),ninth.address()));
+            assertTrue(a.endpoint.abandonDiscovered(nodes.get(0).id,handshakeKey(nodes.get(0)),nodes.get(0).address()));
+            assertEquals(7,a.sessions.unconfirmedCount());
+            for(int i=1;i<8;i++)assertTrue(a.endpoint.isDiscoveredPending(nodes.get(i).id));
+            a.endpoint.startDiscovered(ninth.id,handshakeKey(ninth),ninth.address());
+            assertTrue(a.endpoint.isDiscoveredPending(ninth.id));
+            assertTrue(a.endpoint.isEstablished(b.id));
+        } finally {
+            for(var node:nodes)node.close();
+        }
+    }
 }

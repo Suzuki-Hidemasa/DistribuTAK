@@ -232,11 +232,61 @@ public class PeerQrTest {
             assertFalse(t.m.endpoint().isEstablished(cid));
             assertFalse("偽の値を覚えない",fake(dht(t.m).directoryForTest(new DhtId(cid)),address,key));
             // 時間がたっても、偽の値は返さない（NODES の返事はこの引きを使う）。経路表に入った相手の場合は LanDhtWiringTest で確かめる。
-            // 核の未確認の項目は核の時計で 90 秒残り、そのあいだは本物の c とも握手できない（04 §5.2）。
+            // あきらめた試みの核の未確認の項目は落ちる（DTAK-33。下の 2 つの試験）。
             // Even as time passes, the fake values are not returned (NODES replies use this lookup). The case of a peer in the routing table is checked in LanDhtWiringTest.
-            // The core's unconfirmed entry stays for 90 seconds on the core's clock, and during that time no handshake with the real c is possible either (04 §5.2).
+            // The core's unconfirmed entry of the abandoned attempt is dropped (DTAK-33; the two tests below).
             for(int i=0;i<5;i++){t.m.offset.addAndGet(S);t.m.tick();t.c.tick();}
             assertFalse(fake(dht(t.m).directoryForTest(new DhtId(cid)),address,key));
+            assertFalse(t.m.endpoint().isDiscoveredPending(cid));
+        }
+    }
+
+    /**
+     * 偽の QR（本物の c の身元・返事のない番地・偽の握手の鍵）をあきらめたあと、本物の c の QR を読むと、核の 90 秒を待たずにつながる（DTAK-33）。
+     * <p>
+     * After giving up a forged QR code (the real c's identity, an address with no reply, a forged handshake key), reading the real c's QR code connects
+     * without waiting for the core's 90 seconds (DTAK-33).
+     */
+    @Test public void realPeerConnectsFromThisSideAfterAForgedQrIsGivenUp()throws Exception{
+        try(var t=new Trio()){
+            var real=shown(t.c);byte[] cid=group(t.c).id(),mid=group(t.m).id();
+            var forged=new PeerContact(unused(t),real.udpPort(),Crypto.x25519Public(random32()),real.identityPublicKey(),real.groupId());
+            t.m.controller.findPeer(forged,t.m.controller.ticket());t.m.drain();
+            assertTrue(t.m.ui.last.text.contains(LanController.PEER_STARTED));
+            runOut(t);
+            t.m.controller.findPeer(real,t.m.controller.ticket());t.m.drain();
+            assertTrue(t.m.ui.last.text.contains(LanController.PEER_STARTED));
+            LanControllerHarness.until(()->t.m.endpoint().isEstablished(cid)&&t.c.endpoint().isEstablished(mid),t.a,t.m,t.c);
+        }
+    }
+
+    /**
+     * 偽の QR をあきらめたあと、本物の相手から始められてもつながる（DTAK-33）。読んだ側の握手の鍵を小さい方にする。
+     * そうでないと、同時開始の決まりで相手の 1 通目が通ってしまい、直す前にも落ちない。
+     * <p>
+     * After a forged QR code is given up, a start from the real peer also connects (DTAK-33). The reader is the one with the smaller handshake key;
+     * otherwise the simultaneous-start rule lets the peer's first message through and the test would not fail before the fix.
+     */
+    @Test public void realPeerConnectsFromItsSideAfterAForgedQrIsGivenUp()throws Exception{
+        try(var t=new Trio()){
+            boolean mLower=AdminRecords.compareBytes(Crypto.x25519Public(group(t.m).handshakeSecret),Crypto.x25519Public(group(t.c).handshakeSecret))<0;
+            var reader=mLower?t.m:t.c;var real=mLower?t.c:t.m;
+            byte[] rid=group(reader).id(),pid=group(real).id();
+            var realQr=shown(real);var readerQr=shown(reader);
+            byte[] address=reader.link.address().getAddress().clone();
+            for(int last=250;;last--){
+                address[3]=(byte)last;boolean taken=false;
+                for(var h:java.util.List.of(t.a,t.m,t.c))taken|=java.util.Arrays.equals(address,h.link.address().getAddress());
+                if(!taken)break;
+            }
+            var forged=new PeerContact(address,realQr.udpPort(),Crypto.x25519Public(random32()),realQr.identityPublicKey(),realQr.groupId());
+            reader.controller.findPeer(forged,reader.controller.ticket());reader.drain();
+            assertTrue(reader.ui.last.text.contains(LanController.PEER_STARTED));
+            for(int i=0;i<40;i++){reader.offset.addAndGet(S);reader.tick();real.tick();Thread.sleep(5);}
+            LanControllerHarness.until(()->reader.ui.statusTexts.stream().anyMatch(text->text.contains(LanController.PEER_FAILED)),reader,real);
+            real.controller.findPeer(readerQr,real.controller.ticket());real.drain();
+            assertTrue(real.ui.last.text.contains(LanController.PEER_STARTED));
+            LanControllerHarness.until(()->reader.endpoint().isEstablished(pid)&&real.endpoint().isEstablished(rid),t.a,t.m,t.c);
         }
     }
 
