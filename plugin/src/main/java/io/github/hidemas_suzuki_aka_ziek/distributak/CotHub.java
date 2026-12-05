@@ -68,11 +68,11 @@ final class CotHub {
         }
     }
     private boolean received(String uid){synchronized(lock){return uid!=null&&union.contains(uid);}}
-    // lock の中で呼ぶ。動いているグループの集合の和を作り直して柵へ渡す。
-    // Called inside lock. Rebuilds the union of the running groups' sets and passes it to the fence.
+    // lock の中で呼ぶ。動いているグループの集合の和を作り直して柵へ渡す。柵が受け取ってから和を書き換える（投げたらハブの和は前のまま）。
+    // Called inside lock. Rebuilds the union of the running groups' sets and passes it to the fence. The union changes only after the fence accepts it (if it throws, the hub keeps the previous union).
     private void pushUnion(){
         Set<String> next=new HashSet<>();for(Port port:started)next.addAll(port.received);
-        union=Set.copyOf(next);real.saved(union);
+        Set<String> copy=Set.copyOf(next);real.saved(copy);union=copy;
     }
 
     /**
@@ -97,8 +97,14 @@ final class CotHub {
             for(Binding port:running())port.guarded.accept(()->{if(!fenced||port.listener.externalMarked(uid))port.listener.external(uid);});
         }
         @Override public boolean externalMarked(String uid){
-            for(Binding port:running())if(port.listener.externalMarked(uid))return true;
-            return false;
+            // 各グループへの問い合わせもそのグループの見張りの中で行う。失敗したグループは印なしとみなし、そのグループだけを止める。
+            // Each group is asked inside its own guard too. A failing group counts as unmarked and only that group stops.
+            boolean[] marked={false};
+            for(Binding port:running()){
+                if(marked[0])break;
+                port.guarded.accept(()->{if(port.listener.externalMarked(uid))marked[0]=true;});
+            }
+            return marked[0];
         }
     }
 
@@ -137,6 +143,9 @@ final class CotHub {
             boolean first;
             synchronized(lock){
                 if(active)throw new IllegalStateException("同期の口は使用中です");
+                // 同じ枠の別の口（枠を外して足し直す前の古い口など）が動いていれば断る。同じグループが 2 つ動かないようにする。
+                // Refuse if another port for the same slot (such as an old port from before the slot was removed and added again) is running, so one group never runs twice.
+                for(Port port:started)if(port.index==index)throw new IllegalStateException("同期の口は使用中です");
                 this.listener=listener;guarded=guardedMain;active=true;
                 first=started.isEmpty();started.add(this);
                 try{
@@ -144,7 +153,12 @@ final class CotHub {
                     if(first)real.start(fanOut,CotHub.this::guard);
                 }catch(RuntimeException|Error failure){
                     started.remove(this);active=false;this.listener=null;guarded=null;
-                    try{pushUnion();}catch(RuntimeException ignored){/* 元の失敗を返す / Report the original failure */}
+                    // 本物の口は使用中にしたあとで投げることがある。最初のグループなら、ここで止める（失敗したグループの stop が main に届く前に、もう片方が始められるように）。
+                    // The real port may throw after becoming active. For the first group, stop it here (so the other group can start before the failed group's stop reaches main).
+                    try{
+                        if(started.isEmpty()){union=Set.of();real.stop();}
+                        else pushUnion();
+                    }catch(RuntimeException ignored){/* 元の失敗を返す / Report the original failure */}
                     throw failure;
                 }
             }
@@ -158,10 +172,10 @@ final class CotHub {
             if(uids.size()>SyncState.MAX_UIDS)throw new IllegalArgumentException("柵の記録が上限です");
             Set<String> copy=Set.copyOf(uids);
             synchronized(lock){
-                received=copy;
-                // 止めたあとの遅れた保存は柵へ渡さない。次に始めるときに和へ入る（9 章の 36）。
-                // A late save after stopping does not reach the fence. It joins the union at the next start (chapter 9 item 36).
-                if(active)pushUnion();
+                Set<String> previous=received;received=copy;
+                // 止めたあとの遅れた保存は柵へ渡さない。次に始めるときに和へ入る（9 章の 36）。柵が断ったら、このグループの集合も前に戻す（ハブと柵を食い違わせない）。
+                // A late save after stopping does not reach the fence. It joins the union at the next start (chapter 9 item 36). If the fence refuses, this group's set goes back too (the hub and the fence never disagree).
+                if(active)try{pushUnion();}catch(RuntimeException|Error failure){received=previous;throw failure;}
             }
         }
         @Override public void captureSaved(SyncState state){
