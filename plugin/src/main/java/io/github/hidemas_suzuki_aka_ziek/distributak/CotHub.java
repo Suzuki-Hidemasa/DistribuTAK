@@ -59,10 +59,10 @@ final class CotHub {
 
     /**
      * その枠のグループへ、自分の位置を送るかを選ぶ（AC#5。今は位置だけ）。送らない枠には、ATAK からの自分の位置を渡さない。
-     * 選んだ値はメモリの中だけで、保存はしない（保存の置き場は決まっていない）。
+     * ハブが持つのはメモリの中の値だけ。保存は枠の position.bin（PositionChoice）で、そのグループの制御が保存を開くとき・消去したとき・選び直したときに、口（CotPort.sendPosition）からここへ渡す。
      * <p>
      * Chooses whether the own position is sent to the group of a slot (AC#5; only the position for now). A slot that opted out gets no own position from ATAK.
-     * The choice lives only in memory and is not saved (where to store it is undecided).
+     * The hub keeps only the in-memory value. It is saved in the slot's position.bin (PositionChoice); the group's controller passes it here through its port (CotPort.sendPosition) when it opens the store, erases, or chooses again.
      * @param index 枠の番号。The slot number.
      * @param send 送るなら true。True to send.
      */
@@ -229,6 +229,7 @@ final class CotHub {
         @Override public long importAttempts(){return real.importAttempts();}
         @Override public String diagnostics(){return real.diagnostics();}
         @Override public String captureStatus(){return real.captureStatus();}
+        @Override public void sendPosition(boolean send){CotHub.this.sendPosition(index,send);}
         @Override public void stop(){
             synchronized(lock){
                 boolean was=active;

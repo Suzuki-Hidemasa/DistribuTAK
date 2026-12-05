@@ -48,4 +48,19 @@ public class RevokedStoredPeerTest {
         }
         try(var f=new LanControllerHarness(disk)){assertTrue(disk.erased);assertNull(disk.state.value);assertTrue(f.ui.last.text.contains("自分の証明書が無効です。消去しました"));}
     }
+    @Test public void secondGroupWithAnInvalidOwnCertificateAsksForTheStripErase()throws Exception{
+        // 推奨 8: 2 つ目からの枠は自分で消去できない（GroupStores が断る）。自分の証明書が無効なときは、帯の消去で外すよう知らせる。消さない。
+        // Recommendation 8: a second or later slot cannot erase itself (GroupStores refuses). With an invalid own certificate, the user is told to remove it with the strip's erase. Nothing is deleted.
+        LanControllerHarness.Disk disk;
+        try(var f=new LanControllerHarness()){f.create();var g=LanBehaviourWiringTest.group(f);
+            g.certificate=AdminRecords.certificate(g.groupId,g.certificate.field(0),g.certificate.field(1),g.certificate.field(2),LanControllerHarness.CLOCK.millis()-AdminRecords.CERTIFICATE_LIFETIME_MILLIS,g.administratorSecret);
+            f.disk.save(g);f.disk.state.value=f.disk.envelope.seal(replaceRevocations(g,g.id()));disk=f.disk;
+        }
+        disk.refuseErase=true;
+        try(var f=LanControllerHarness.unreadable(disk,LanControllerHarness.CLOCK)){
+            assertFalse(disk.erased);assertNotNull(disk.state.value);
+            assertTrue(f.ui.last.text.contains(LanController.SLOT_CERTIFICATE_INVALID));
+            assertFalse(f.ui.last.text.contains("消去しました"));assertFalse(f.ui.last.running);
+        }
+    }
 }

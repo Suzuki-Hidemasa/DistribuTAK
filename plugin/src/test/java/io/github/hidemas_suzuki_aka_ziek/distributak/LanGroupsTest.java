@@ -70,7 +70,7 @@ public class LanGroupsTest {
     private GroupSlot populate(int index)throws Exception {
         GroupSlot slot=GroupSlot.of(root.toFile(),index);
         Files.createDirectories(slot.directory.toPath());
-        for(String name:new String[]{"state.bin","settings.bin","sync.bin","external.bin"})
+        for(String name:new String[]{"state.bin","settings.bin","sync.bin","external.bin",PositionChoice.FILE})
             Files.write(slot.directory.toPath().resolve(name),new byte[]{(byte)(index+1),2,3});
         keys.aliases.add(slot.alias);
         return slot;
@@ -539,7 +539,9 @@ public class LanGroupsTest {
      */
     static final class FakeScreen implements GroupView.Screen {
         LanController attached;boolean visible;int detaches,hides;final List<String> texts=new ArrayList<>();long epoch=7;
-        byte[] pixels;
+        byte[] pixels,backupPixels,peerPixels;
+        public void adminBackupQr(byte[] value){backupPixels=value;}
+        public void peerQr(byte[] value){peerPixels=value;}
         public void attach(LanController controller){attached=controller;}
         public void detach(){attached=null;detaches++;}
         public void setVisible(boolean value){visible=value;}
@@ -571,7 +573,7 @@ public class LanGroupsTest {
         view.select(1);assertEquals(0,view.choices().selected);
         // 足すと、2 つ目の画面に結ばれ、足した直後はその画面へ切り替わる。結ぶ前の表示は結んだときに出す。
         // After adding, the second screen is attached and selected right away. A render from before attaching is shown on attach.
-        view.adding();groups.add();drainAll();
+        view.adding(groups);groups.add();drainAll();
         made[0].render(status("before"));
         assertTrue(second.texts.isEmpty());
         view.refresh(groups);
@@ -676,5 +678,92 @@ public class LanGroupsTest {
         assertFalse(ports.get(1).ready());
         assertTrue(ports.get(0).ready());assertTrue(real.active);assertEquals(stopsBefore,real.stops);
         assertTrue(a.ui.last.running);
+    }
+
+    @Test public void addIsDisabledRightAfterPressingUntilItsResultArrives()throws Exception {
+        // 推奨 6: 「足す」は押したらすぐ押せなくする。2 回押しで「足せません」が残らない。
+        // Recommendation 6: adding is disabled right after the press, so a double press never leaves "cannot add".
+        populate(0);
+        var view=new GroupView(new FakeScreen(),new FakeScreen());
+        var groups=groups(harness());
+        groups.start();drainAll();view.refresh(groups);
+        assertTrue(view.choices().add);
+        view.adding(groups);groups.add();view.refresh(groups);
+        // 作業スレッドが動く前でも、もう押せない。
+        // It cannot be pressed even before the worker runs.
+        assertFalse(view.choices().add);
+        drainAll();view.refresh(groups);
+        assertTrue(view.choices().second);assertEquals(1,view.choices().selected);
+        assertNull(view.choices().notice);
+    }
+
+    @Test public void failedAddClearsTheSwitchFlagAndAllowsAddingAgain()throws Exception {
+        // 軽微 13: 足すのに失敗したら、切り替えの印を下ろし、足すを押せるように戻す。あとで足せても勝手に切り替えない。
+        // Minor 13: when adding fails, the switch flag is cleared and adding is allowed again. A later add does not switch by itself.
+        populate(0);
+        boolean[] fail={true};
+        LanGroups.Controllers flaky=slot->{if(fail[0])throw new IllegalStateException("private detail");return controllers.open(slot);};
+        var view=new GroupView(new FakeScreen(),new FakeScreen());
+        var groups=new LanGroups(harness().controller,slots,flaky,work,Runnable::run);
+        groups.start();drainAll();view.refresh(groups);
+        view.adding(groups);groups.add();drainAll();view.refresh(groups);
+        assertEquals(LanGroups.ADD_REFUSED,view.choices().notice);
+        assertTrue(view.choices().add);
+        fail[0]=false;groups.add();drainAll();view.refresh(groups);
+        assertTrue(view.choices().second);assertEquals(0,view.choices().selected);
+    }
+
+    @Test public void removingTheSecondClosesItsSecureWindowsAndWipesEveryQrKind()throws Exception {
+        // 推奨 9: 2 つ目を外すと、その画面の秘密の窓を閉じる。外したあとの控えの QR とメンバーを探す QR の画素も消す。
+        // Recommendation 9: removing the second group closes its screen's secure windows, and backup and peer QR pixels after removal are wiped too.
+        populate(0);
+        var first=new FakeScreen();var second=new FakeScreen();
+        var view=new GroupView(first,second);
+        GroupView.Proxy[] made={null};
+        LanGroups.Controllers bound=slot->{var proxy=view.proxy();made[0]=proxy;var controller=controllers.open(slot);view.bind(controller,proxy);return controller;};
+        var groups=new LanGroups(harness().controller,slots,bound,work,Runnable::run);
+        groups.start();drainAll();view.shown(true);
+        view.adding(groups);groups.add();drainAll();view.refresh(groups);
+        int hides=second.hides;
+        groups.remove(1);drainAll();view.refresh(groups);
+        assertTrue(second.hides>hides);
+        byte[] backup={4,5,6},peer={7,8,9};
+        made[0].adminBackupQr(backup);made[0].peerQr(peer);
+        assertNull(second.backupPixels);assertNull(second.peerPixels);
+        assertArrayEquals(new byte[3],backup);assertArrayEquals(new byte[3],peer);
+    }
+
+    @Test public void closingGroupViewDropsKeptProxies()throws Exception {
+        // 軽微 13: 閉じるときに、預かったままの Proxy を外して空にする。あとから画面へ何も渡さない。
+        // Minor 13: on close, the kept proxies are detached and dropped. Nothing reaches the screen afterwards.
+        var view=new GroupView(new FakeScreen(),new FakeScreen());
+        var proxy=view.proxy();
+        view.bind(harness().controller,proxy);proxy.render(status("kept"));
+        view.close();
+        byte[] pixels={1,2,3};proxy.qr(pixels);
+        assertArrayEquals(new byte[3],pixels);
+        assertFalse(proxy.foreground());
+        var late=new FakeScreen();proxy.attach(late);assertTrue(late.texts.isEmpty());
+    }
+
+    @Test public void closingStopsTheFirstGroupAtOnceEvenWithWorkQueuedOnLanGroups()throws Exception {
+        // 推奨 3: ATAK を閉じるとき、1 つ目は先に直接閉じる。LanGroups の作業スレッドに仕事が残っていても、すぐに止まる。
+        // Recommendation 3: when ATAK closes, the first group is closed directly first. It stops at once even if work remains on the LanGroups worker.
+        populate(0);
+        var a=harness();
+        var groups=groups(a);
+        groups.start();
+        LanGroups.closeAll(a.controller,groups);
+        // LanGroups の作業スレッドはまだ動いていないが、1 つ目の作業スレッドはもう閉じた。
+        // The LanGroups worker has not run yet, but the first group's worker is already closed.
+        assertTrue(a.work.closed);
+        drainAll();
+        assertTrue(work.closed);
+        // LanGroups を作れなかったとき（null）も、1 つ目は閉じる。2 回目の close は何もしない。
+        // The first group is closed even without LanGroups (null). A second close does nothing.
+        var b=harness();
+        LanGroups.closeAll(b.controller,null);
+        assertTrue(b.work.closed);
+        b.controller.close();
     }
 }

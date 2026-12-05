@@ -19,19 +19,26 @@ public class GroupBudgetTest {
         assertEquals(ColdFileStore.DEFAULT_BYTES,GroupBudget.spillBytes(1));
         assertEquals(ColdFileStore.DEFAULT_FILES,GroupBudget.spillFiles(1));
         assertEquals(8192,GroupBudget.cacheEntries(1));
-        assertEquals(4*1024*1024,GroupBudget.cacheBytes(base));
+        assertEquals(4*1024*1024,GroupBudget.cacheBytes(base,1));
     }
 
-    @Test public void twoGroupsShareTheDeviceWideValuesEvenly(){
-        // 2 つのグループでは、端末全体の値（一覧の予算・退避の 64 MiB と件数・熱いキャッシュ）を半分ずつにする。
-        // With two groups, the device-wide values (list budget, the 64 MiB spill and its file count, the hot cache) are halved.
+    @Test public void twoGroupsShareOnlyTheByteAmounts(){
+        // 必修 1・2: 2 つのグループでは、バイトの量（一覧の予算の全体・退避の 64 MiB・熱いキャッシュの 4 MiB）だけを半分ずつにする。
+        // 件数（熱いキャッシュの参照・退避のファイルの数）は分けない。満杯のグループ 1 つで 4096 件を超えて要ることがあるため。
+        // Required 1 and 2: with two groups only the byte amounts (the list budget's total, the 64 MiB spill, the 4 MiB hot cache) are halved.
+        // The counts (hot cache references, spill file count) are not split, because one full group can need more than 4096.
         SyncLimits base=SyncLimits.forHeap(512L*1024*1024);
         SyncLimits half=GroupBudget.limits(base,2);
         assertEquals(base.totalBytes()/2,half.totalBytes());
-        assertEquals(base.peerBytes()/2,half.peerBytes());
+        // 相手ごとの上限（8 MiB）は 1 つのグループの中の値なので分けない。
+        // The per-peer limit (8 MiB) is a value inside one group, so it is not split.
+        assertEquals(base.peerBytes(),half.peerBytes());
         assertEquals(ColdFileStore.DEFAULT_BYTES/2,GroupBudget.spillBytes(2));
-        assertEquals(ColdFileStore.DEFAULT_FILES/2,GroupBudget.spillFiles(2));
-        assertEquals(4096,GroupBudget.cacheEntries(2));
+        assertEquals(ColdFileStore.DEFAULT_FILES,GroupBudget.spillFiles(2));
+        assertEquals(8192,GroupBudget.cacheEntries(2));
+        // ヒープ 512 MiB でも、熱いキャッシュは 1 グループ 2 MiB（4 MiB を 2 で割る）。
+        // Even with a 512 MiB heap, the hot cache is 2 MiB per group (4 MiB divided by 2).
+        assertEquals(2*1024*1024,GroupBudget.cacheBytes(half,2));
         // 2 つの和は 1 つ分を超えない。
         // The sum of the two never exceeds one group's share.
         assertTrue(2L*half.totalBytes()<=base.totalBytes());
@@ -54,6 +61,6 @@ public class GroupBudgetTest {
         SyncLimits base=SyncLimits.forHeap(8);
         SyncLimits half=GroupBudget.limits(base,2);
         assertTrue(half.peerBytes()>=1);assertTrue(half.totalBytes()>=half.peerBytes());
-        assertTrue(GroupBudget.cacheBytes(half)>=1);
+        assertTrue(GroupBudget.cacheBytes(half,2)>=1);
     }
 }

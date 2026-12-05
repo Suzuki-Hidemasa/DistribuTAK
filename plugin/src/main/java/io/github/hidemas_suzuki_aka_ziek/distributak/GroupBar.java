@@ -37,7 +37,9 @@ final class GroupBar {
         notice=new TextView(context);notice.setVisibility(View.GONE);root.addView(notice);
         first=button(FIRST,()->{view.select(0);refresh();});
         second=button(SECOND,()->{view.select(1);refresh();});
-        add=button(ADD,()->{view.adding();groups.add();});
+        // 押したらすぐ足すを押せなくする（結果が出るまで。2 回押しで「足せません」が残らないように）。
+        // Adding is disabled right after the press (until the result arrives, so a double press never leaves "cannot add").
+        add=button(ADD,()->{view.adding(groups);groups.add();refresh();});
         remove=button(REMOVE,this::confirmRemove);
     }
     private Button button(String title,Runnable action){

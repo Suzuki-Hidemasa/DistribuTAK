@@ -99,6 +99,10 @@ final class LanGroups implements AutoCloseable {
     // 画面のための写し: 外し損ねた枠があるか・消去の途中か。
     // Copies for the screen: whether a slot failed to be removed, and whether an erase is in progress.
     private volatile boolean leftoverView,removingView;
+    // 終わった「足す」の数（成否によらない）。adds は作業スレッドだけで変え、addsView は一覧の写しのあとで書く（画面が、足した結果と一覧を同じ順で読めるように）。
+    // The number of finished adds (whatever the result). adds changes only on the worker; addsView is written after the list copy (so the screen reads the add result and the list in the same order).
+    private int adds;
+    private volatile int addsView;
     private boolean started,recovered,removing,closed;
     // 止め損ねて消去したあと。次の起動まで足すのを断る（古い通信が残っているかもしれないため）。
     // After an erase whose stop failed. Adding is refused until the next start (the old network may still be alive).
@@ -186,6 +190,9 @@ final class LanGroups implements AutoCloseable {
      */
     void add(){submit(this::addInternal);}
     private void addInternal() {
+        try{addOnce();}finally{adds++;}
+    }
+    private void addOnce() {
         // 読めない・開けないの固定文は、断っても上書きしない（そちらのほうが直し方を伝える）。
         // The unreadable and unopenable texts are not overwritten when refusing (they tell how to recover).
         if(broken||UNOPENABLE.equals(notice))return;
@@ -304,6 +311,28 @@ final class LanGroups implements AutoCloseable {
      * Whether erasing the second group is in progress.
      */
     boolean removing(){return removingView;}
+    /**
+     * 終わった「足す」の数（成否によらない）。画面が、押した「足す」の結果が出たかを知るのに使う。
+     * <p>
+     * The number of finished adds (whatever the result). The screen uses it to know whether the add it pressed has settled.
+     */
+    int addsDone(){return addsView;}
+
+    /**
+     * ATAK を閉じるときに、1 つ目の制御を先に直接閉じてから LanGroups を閉じる（04 §8.4）。
+     * LanGroups の作業スレッドに仕事が残っていても、1 つ目はすぐに止まる。LanGroups が閉じるときの 2 回目の close は何もしない。
+     * LanGroups を作る途中で失敗したとき（groups が null）も、1 つ目は閉じる。
+     * <p>
+     * When ATAK closes, closes the first controller directly first, then closes LanGroups (04 §8.4).
+     * The first group stops right away even if work remains on the LanGroups worker. The second close from LanGroups does nothing.
+     * The first group is closed even when building LanGroups failed (groups is null).
+     * @param first 1 つ目の制御。無ければ null。The first controller, or null.
+     * @param groups 端末の LanGroups。無ければ null。The device's LanGroups, or null.
+     */
+    static void closeAll(LanController first,LanGroups groups){
+        try{if(first!=null)first.close();}
+        finally{if(groups!=null)groups.close();}
+    }
 
     /**
      * すべてのグループの制御と作業スレッドを閉じる。
@@ -322,7 +351,7 @@ final class LanGroups implements AutoCloseable {
                 try{task.run();}
                 finally{
                     view=Collections.unmodifiableMap(new TreeMap<>(running));
-                    share=Math.max(1,running.size());leftoverView=!leftover.isEmpty();removingView=removing;
+                    share=Math.max(1,running.size());leftoverView=!leftover.isEmpty();removingView=removing;addsView=adds;
                     main.accept(()->{});
                 }
             });

@@ -63,12 +63,19 @@ public final class DistribuTakPlugin extends AbstractPlugin {
         private GroupView view;
         private GroupBar bar;
         private LanGroups groups;
+        // 1 つ目の制御。LanGroups を作る途中で失敗しても閉じられるように、フィールドに持つ。
+        // The first controller, kept in a field so it can be closed even if building LanGroups fails.
+        private LanController first;
 
         Component(IHostUIService hostUI) { this.hostUI = hostUI; }
         @Override public void onCreate(Context context, Intent intent, MapView map) {
             Context host = map.getContext();
             screen = new LanScreen(host);
             secondScreen = new LanScreen(host);
+            // 画面の上に、どちらのグループの画面かの見出しを出す（消去の確かめの窓にも使う）。
+            // A heading on top of each screen tells which group it is (also used in the erase confirmation).
+            screen.heading(GroupBar.FIRST);
+            secondScreen.heading(GroupBar.SECOND);
             GroupView switcher = new GroupView(screen, secondScreen);
             view = switcher;
             bar = new GroupBar(host, view);
@@ -84,7 +91,7 @@ public final class DistribuTakPlugin extends AbstractPlugin {
             IntSupplier share = () -> { LanGroups value = holder.get(); return value == null ? listed : value.share(); };
             // 1 つ目は今のとおり作る。2 つ目が無いときの動きは今と同じ。
             // The first group is built as today. Without a second group the behavior is unchanged.
-            LanController first = AndroidLanRuntime.create(host, screen, DistribuTakPlugin::checkBouncyCastleLoader,
+            first = AndroidLanRuntime.create(host, screen, DistribuTakPlugin::checkBouncyCastleLoader,
                     GroupSlot.of(host.getApplicationContext().getNoBackupFilesDir(), 0), hub.port(0), share);
             screen.attach(first);
             Handler main = new Handler(Looper.getMainLooper());
@@ -95,7 +102,7 @@ public final class DistribuTakPlugin extends AbstractPlugin {
                 LanController controller = AndroidLanRuntime.create(host, proxy, DistribuTakPlugin::checkBouncyCastleLoader, slot, hub.port(slot.index), share);
                 switcher.bind(controller, proxy);
                 return controller;
-            }, AndroidLanRuntime.tasks("distributak-groups"), task -> main.post(() -> { task.run(); if (bar != null) bar.refresh(); }), listed);
+            }, AndroidLanRuntime.tasks("distributak-groups"), task -> main.post(() -> { task.run(); refreshBar(); }), listed);
             holder.set(groups);
             // 2 つ目の画面の「消去」は、枠ごと外す（04 §8.4）。1 つ目の消去は今のまま。
             // The second screen's "erase" removes the whole slot (04 §8.4). The first group's erase is unchanged.
@@ -140,10 +147,19 @@ public final class DistribuTakPlugin extends AbstractPlugin {
             if (secondScreen != null) secondScreen.close();
             // すべてのグループの制御（1 つ目を含む）と、LanGroups の作業スレッドを閉じる。
             // Closes every group's controller (including the first) and LanGroups' worker.
-            if (groups != null) groups.close();
+            // 1 つ目を先に直接閉じる（LanGroups の作業スレッドに仕事が残っていても、すぐに止まる）。LanGroups が閉じるときの 2 回目の close は何もしない。
+            // The first group is closed directly first (it stops right away even if work remains on the LanGroups worker). The second close from LanGroups does nothing.
+            LanGroups.closeAll(first, groups);
+            if (view != null) view.close();
             if (pane != null) hostUI.closePane(pane);
             if (dialog != null) dialog.dismiss();
-            pane = null; dialog = null; screen = null; secondScreen = null; groups = null; bar = null; view = null;
+            pane = null; dialog = null; screen = null; secondScreen = null; groups = null; bar = null; view = null; first = null;
+        }
+        // 帯を読み直す。失敗しても ATAK の main へ例外を出さない（固定文だけを記録する）。
+        // Rereads the strip. A failure never throws into ATAK's main thread (only a fixed text is logged).
+        private void refreshBar() {
+            try { if (bar != null) bar.refresh(); }
+            catch (RuntimeException e) { Log.i(TAG, "GROUP_BAR_REFRESH_FAILED"); }
         }
     }
 

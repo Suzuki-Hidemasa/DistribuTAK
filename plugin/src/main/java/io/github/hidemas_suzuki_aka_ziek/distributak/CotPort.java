@@ -23,6 +23,13 @@ interface CotPort {
     default long importAttempts(){return 0;}
     String diagnostics();
     default String captureStatus(){return "";}
+    /**
+     * このグループへ自分の位置を送るかを、ハブに伝える（AC#5。04 §8.4）。ハブの口だけが使う。既定は何もしない。
+     * <p>
+     * Tells the hub whether the own position is sent to this group (AC#5; 04 §8.4). Only the hub's port uses it. By default it does nothing.
+     * @param send 送るなら true。True to send.
+     */
+    default void sendPosition(boolean send){}
     void stop();
     CotPort NONE=new CotPort(){
         public String selfUid(){return null;}

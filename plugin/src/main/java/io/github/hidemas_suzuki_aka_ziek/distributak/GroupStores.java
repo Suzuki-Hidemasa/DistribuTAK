@@ -26,6 +26,16 @@ final class GroupStores implements LanRuntime.Stores {
      */
     interface FirstEraser { LanRuntime.Storage erase(GroupSlot slot,Runnable stop,Runnable wipe)throws Exception; }
 
+    /**
+     * 2 つ目からの枠で、制御が自分で消去しようとしたときに投げる（帯の消去で外す。04 §8.4）。
+     * <p>
+     * Thrown when a controller of a second or later slot tries to erase by itself (it is removed with the strip's erase; 04 §8.4).
+     */
+    static final class SlotEraseRefused extends UnsupportedOperationException {
+        private static final long serialVersionUID=1L;
+        SlotEraseRefused(){super("2 つ目からのグループは、帯の消去で外します");}
+    }
+
     final GroupSlot slot;
     private final Opener opener;
     private final FirstEraser eraser;
@@ -51,7 +61,7 @@ final class GroupStores implements LanRuntime.Stores {
      * @throws UnsupportedOperationException 2 つ目からの枠のとき。For a second or later slot.
      */
     @Override public LanRuntime.Storage erase(Runnable stop,Runnable wipe)throws Exception {
-        if(slot.index!=0){throw new UnsupportedOperationException("2 つ目からのグループの消去はまだ使えません");}
+        if(slot.index!=0){throw new SlotEraseRefused();}
         return eraser.erase(slot,stop,wipe);
     }
 }

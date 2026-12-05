@@ -80,7 +80,7 @@ final class LanControllerHarness implements AutoCloseable {
             public void markPending(){erasing=true;initialPending=initial;}
             public void stop(){}
             public void deleteKey(){}
-            public void deleteRecords(){state.value=null;temporary.value=null;sync.value=null;external.value=null;settings.value=null;}
+            public void deleteRecords(){state.value=null;temporary.value=null;sync.value=null;external.value=null;settings.value=null;position=null;}
             public void markComplete(){if(!initial)erased=true;}
             public void wipeMemory(){}
             public void clearPending(){if(initialPending==initial)erasing=false;}
@@ -91,7 +91,24 @@ final class LanControllerHarness implements AutoCloseable {
         }
         public LanRuntime.Storage open()throws Exception{StoreRecovery.resume(target(false),target(true));temporary.value=null;return this;}
         Runnable afterStop=()->{};
-        public LanRuntime.Storage erase(Runnable stop,Runnable wipe)throws Exception{stop.run();afterStop.run();StoreRecovery.erase(target());wipe.run();port=freePort();portDraws++;return this;}
+        // 位置を送るかの選択の保存（position.bin の代わり。9 章の 43）と、保存に失敗させる印。
+        // The saved position choice (standing in for position.bin; chapter 9 item 43) and a flag that makes saving fail.
+        byte[] position;boolean failPosition;
+        // 2 つ目からの枠のように、自分での消去を断る印（04 §8.4）。
+        // A flag that refuses erasing by itself, like a second or later slot (04 §8.4).
+        boolean refuseErase;
+        @Override public PositionChoice.Reading loadPosition(){
+            return PositionChoice.load(new PositionChoice.Blob(){
+                public boolean exists(){return position!=null;}
+                public byte[] read(){return position.clone();}
+                public void write(byte[] bytes){position=bytes.clone();}
+            });
+        }
+        @Override public void savePosition(boolean send)throws Exception{
+            if(failPosition)throw new java.io.IOException("position");
+            position=PositionChoice.encode(send);
+        }
+        public LanRuntime.Storage erase(Runnable stop,Runnable wipe)throws Exception{if(refuseErase)throw new GroupStores.SlotEraseRefused();stop.run();afterStop.run();StoreRecovery.erase(target());wipe.run();port=freePort();portDraws++;return this;}
         private SyncStateStorage.Source source(StateEnvelopeTest.MemoryTarget file){return new SyncStateStorage.Source(){
             public boolean exists(){return file.value!=null;}
             public byte[] read(){return file.value.clone();}

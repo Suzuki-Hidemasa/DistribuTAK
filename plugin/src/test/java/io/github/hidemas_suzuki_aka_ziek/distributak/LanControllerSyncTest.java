@@ -103,7 +103,7 @@ public class LanControllerSyncTest {
             var limits=(io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncLimits)LanControllerHarness.field(sync,"limits");
             assertEquals(GroupBudget.limits(io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncLimits.DEFAULT,2),limits);
             var cache=LanControllerHarness.field(sync,"cache");
-            assertEquals(GroupBudget.cacheBytes(limits),LanControllerHarness.field(cache,"memoryLimit"));
+            assertEquals(GroupBudget.cacheBytes(limits,2),LanControllerHarness.field(cache,"memoryLimit"));
             assertEquals(GroupBudget.cacheEntries(2),LanControllerHarness.field(cache,"referenceLimit"));
         }
         // 1 つのときは今と同じ値。

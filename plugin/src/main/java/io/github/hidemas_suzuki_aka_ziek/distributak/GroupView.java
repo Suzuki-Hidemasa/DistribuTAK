@@ -79,6 +79,9 @@ final class GroupView {
     private Proxy attachedProxy;
     private int selected;
     private boolean shown,selectAdded;
+    // 押した「足す」が終わったとみなす LanGroups.addsDone の値。0 なら待っていない。
+    // The LanGroups.addsDone value at which the pressed add counts as settled. 0 means not waiting.
+    private int pendingAdd;
     private Choices choices=new Choices(false,false,false,0,null);
 
     /**
@@ -107,11 +110,14 @@ final class GroupView {
     void bind(LanController controller,Proxy proxy){proxies.put(Objects.requireNonNull(controller),Objects.requireNonNull(proxy));}
 
     /**
-     * 利用者が 2 つ目を足すを押した。2 つ目ができたら、その画面へ切り替える。
+     * 利用者が 2 つ目を足すを押した。その「足す」の結果が出るまで、足すを押せなくする（2 回押しで「足せません」が残らないように）。
+     * 2 つ目ができたら、その画面へ切り替える。足せなかったときは、切り替えの印を下ろす。
      * <p>
-     * The user pressed "add the second group". When it appears, the view switches to it.
+     * The user pressed "add the second group". Adding cannot be pressed again until that add settles (so a double press never leaves "cannot add").
+     * When the second group appears, the view switches to it. If adding fails, the switch flag is cleared.
+     * @param groups 端末の LanGroups。The device's LanGroups.
      */
-    void adding(){selectAdded=true;}
+    void adding(LanGroups groups){selectAdded=true;pendingAdd=groups.addsDone()+1;}
 
     /**
      * LanGroups の今の値から、画面を結び直し、選択肢を作り直す。
@@ -120,6 +126,9 @@ final class GroupView {
      * @param groups 端末の LanGroups。The device's LanGroups.
      */
     void refresh(LanGroups groups){
+        // 先に「足す」の終わりを読んでから一覧を読む（LanGroups は一覧の写しのあとで数を書くので、終わったなら一覧も新しい）。
+        // Read whether the add finished before reading the list (LanGroups writes the count after the list copy, so a finished add means the list is new too).
+        boolean addSettled=pendingAdd!=0&&groups.addsDone()>=pendingAdd;
         LanController current=groups.controller(1);
         if(current!=attached){
             // 前の 2 つ目を外す。古い制御からの表示は、もう画面へ届かない。
@@ -134,10 +143,13 @@ final class GroupView {
                 if(selectAdded){selected=1;selectAdded=false;}
             }
         }
+        // 押した「足す」が終わったら（足せなかったときも）、切り替えの印を下ろして、足すを押せるように戻す。
+        // Once the pressed add has settled (even if it failed), clear the switch flag and allow adding again.
+        if(addSettled){pendingAdd=0;selectAdded=false;}
         if(attached==null&&selected==1)selected=0;
         boolean has=attached!=null,broken=groups.broken(),leftover=groups.leftover(),removing=groups.removing();
         String notice=groups.notice();
-        boolean add=!has&&!broken&&!leftover&&!removing&&(notice==null||!NO_ADD.contains(notice));
+        boolean add=pendingAdd==0&&!has&&!broken&&!leftover&&!removing&&(notice==null||!NO_ADD.contains(notice));
         boolean remove=!removing&&(has||broken||leftover);
         choices=new Choices(has,add,remove,selected,notice);
         apply();
@@ -167,6 +179,17 @@ final class GroupView {
      * The current choices.
      */
     Choices choices(){return choices;}
+    /**
+     * ATAK を閉じるときに、預かったままの Proxy と結んでいる Proxy をすべて外して空にする（あとから画面へ何も渡さず、QR の画素は消す）。
+     * <p>
+     * When ATAK closes, detaches and drops every Proxy still kept and the attached one (nothing reaches the screen afterwards, and QR pixels are wiped).
+     */
+    void close(){
+        for(Proxy proxy:proxies.values())proxy.detach();
+        proxies.clear();
+        if(attachedProxy!=null){attachedProxy.detach();attachedProxy=null;}
+        selectAdded=false;pendingAdd=0;
+    }
     private void apply(){
         first.setVisible(shown&&selected==0);
         second.setVisible(shown&&selected==1&&attached!=null);

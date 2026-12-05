@@ -96,6 +96,20 @@ final class LanRuntime {
         void setPort(int port,LanGroup group)throws Exception;
         /** もう片方のグループの枠がこのポートを使っているか（04 §8.4・9 章の 39 c）。既定は false。 Whether the other group's slot uses this port (04 §8.4, chapter 9 item 39 c). False by default. */
         default boolean portTaken(int port)throws Exception{return false;}
+        /**
+         * この枠の「位置を送る／送らない」の選択を読む（04 §8.4・9 章の 43）。既定は送る。
+         * <p>
+         * Reads this slot's "send / do not send the position" choice (04 §8.4, chapter 9 item 43). Sends by default.
+         * @return 読んだ結果。The result.
+         */
+        default PositionChoice.Reading loadPosition(){return PositionChoice.Reading.SEND;}
+        /**
+         * この枠の「位置を送る／送らない」の選択を保存する（04 §8.4・9 章の 43）。既定は保存の口が無いので断る。
+         * <p>
+         * Saves this slot's "send / do not send the position" choice (04 §8.4, chapter 9 item 43). By default there is no storage, so it refuses.
+         * @param send 送るなら true。True to send.
+         */
+        default void savePosition(boolean send)throws Exception{throw new UnsupportedOperationException("位置の選択の保存の口がありません");}
     }
     interface Stores {
         Storage open()throws Exception;

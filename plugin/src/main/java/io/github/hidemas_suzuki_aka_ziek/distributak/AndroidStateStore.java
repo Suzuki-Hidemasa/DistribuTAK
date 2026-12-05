@@ -16,7 +16,7 @@ import io.github.hidemas_suzuki_aka_ziek.distributak.core.ExternalMarks;
 /** ATAKのUIDの内部領域だけを使う。操作はControllerの作業スレッドと核のjoinスレッドから呼ぶ。
  * 同時には呼ばず、Controllerが口のcloseでjoinの終了を待ってから確定・取消・消去する。 */
 final class AndroidStateStore implements LanRuntime.Storage {
-    private final AtomicFile state,settings,completed,joining,sync,external;
+    private final AtomicFile state,settings,completed,joining,sync,external,position;
     private final File directory,root;
     private final GroupSlot slot;
     private final StateEnvelope envelope;
@@ -49,6 +49,7 @@ final class AndroidStateStore implements LanRuntime.Storage {
         completed=new AtomicFile(new File(directory,"erased.bin"));
         sync=new AtomicFile(new File(directory,"sync.bin"));
         external=new AtomicFile(new File(directory,"external.bin"));
+        position=new AtomicFile(new File(directory,PositionChoice.FILE));
         erased=exists(completed);
         envelope=new StateEnvelope(new StateEnvelope.CipherBox(){
             public StateEnvelope.Sealed seal(byte[] plain,byte[] aad)throws Exception {
@@ -334,6 +335,25 @@ final class AndroidStateStore implements LanRuntime.Storage {
      * Whether the other group's slot uses this port (04 §8.4, chapter 9 item 39 c). The settings are only read raw.
      */
     @Override public boolean portTaken(int value){return LanSupport.otherPorts(root,slot.index).contains(value);}
+    /**
+     * この枠の position.bin を読む（04 §8.4・9 章の 43）。無ければ送る、読めなければ送らない。
+     * <p>
+     * Reads this slot's position.bin (04 §8.4, chapter 9 item 43). Missing means send; unreadable means do not send.
+     */
+    @Override public PositionChoice.Reading loadPosition(){return PositionChoice.load(positionBlob());}
+    /**
+     * この枠の position.bin に書く。制御の作業スレッドで呼ぶので、消去・枠を外すのと重ならない（枠のディレクトリを作り直さない）。
+     * <p>
+     * Writes this slot's position.bin. It is called on the controller's worker, so it never overlaps erasing or removing the slot (the slot directory is never recreated).
+     */
+    @Override public void savePosition(boolean send)throws Exception{PositionChoice.save(positionBlob(),send);}
+    private PositionChoice.Blob positionBlob(){
+        return new PositionChoice.Blob(){
+            public boolean exists(){return AndroidStateStore.exists(position);}
+            public byte[] read()throws Exception{return AndroidStateStore.read(position,PositionChoice.MAX_BYTES);}
+            public void write(byte[] bytes)throws Exception{StateEnvelope.writeAtomic(bytes,new Target(position));}
+        };
+    }
     public void setPort(int next,LanGroup group)throws Exception {
         LanSupport.port(next,new SecureRandom());
         int previous=port;
