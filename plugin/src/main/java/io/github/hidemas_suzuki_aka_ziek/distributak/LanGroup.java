@@ -5,6 +5,7 @@ import java.io.*;
 import java.net.*;
 import java.security.SecureRandom;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.*;
 import org.bouncycastle.util.encoders.Hex;
 import io.github.hidemas_suzuki_aka_ziek.distributak.core.*;
@@ -52,6 +53,23 @@ final class LanGroup implements AutoCloseable {
     // 署名者が一覧から外れた保存の相手を、出し直しの証明書（更新待ちか名簿）へ差し替えて保存したとき true（04 §4.5）。口の期待を替えたら false に戻す。
     // True when the saved peer whose signer left the list was replaced with its reissued certificate (pending renewal or roster) (04 §4.5). Back to false once the endpoint's expectation is updated.
     boolean signerRemovedPeerReplaced;
+    /**
+     * 開き直しをまたいで引き継ぐ握手の時刻（DTAK-35。04 §3.4）。前に作った管理の最後の時刻の最大値で、増えるだけ。
+     * メモリだけに持ち、保存しない（アプリや端末の再起動のあとは引き継がない）。ログに出さない。グループを閉じたら忘れる。
+     * グループを閉じて読み直す開き直しをまたぐ値は、LanController が持ち、{@link #carryTimestamp} で渡す。
+     * <p>
+     * Handshake timestamp carried over across reopens (DTAK-35; 04 §3.4). The maximum of the last timestamps of managers created
+     * before; it only increases. Held only in memory and not saved (not carried over after an app or device restart). Not logged.
+     * Forgotten when the group is closed. LanController holds the value across reopens that close and reload the group, and passes
+     * it in with {@link #carryTimestamp}.
+     */
+    private Instant sessionTimestamp;
+    /**
+     * 最後に作った管理。次に作るときに、その最後の時刻を読む（閉じたあとでも読める）。
+     * <p>
+     * The manager created last. Its last timestamp is read when the next one is created (readable even after close).
+     */
+    private SessionManager lastSessions;
     /**
      * 控えから戻した鍵の覚え（公開の値だけ。04 §8.1・state-v6-migration.md。2026-12-05 の利用者の決定）。
      * 段階 1 の保存で戻した鍵の公開鍵と公開の記録 2 件を入れ、その鍵を外す一覧の保存で「外した鍵」へ移す。
@@ -280,15 +298,38 @@ final class LanGroup implements AutoCloseable {
     UdpEndpoint.CloseReason pendingRenewalReason(){return pendingRenewalFailure;}
     byte[] removeRenewal(byte[] peerId){return pendingRenewals.remove(Hex.toHexString(peerId));}
     void restoreRenewal(byte[] peerId,byte[] value){if(value!=null)pendingRenewals.put(Hex.toHexString(peerId),value);}
+    /**
+     * 外から引き継ぐ握手の時刻を足し込む。今の値より後のときだけ採る（増えるだけ。null は無視する）。
+     * <p>
+     * Folds in a handshake timestamp carried over from outside. It is taken only when after the current value (it only increases; null is ignored).
+     *
+     * @param carried 引き継ぐ時刻か null。The carried-over timestamp, or null.
+     */
+    void carryTimestamp(Instant carried){
+        if(carried!=null&&(sessionTimestamp==null||carried.isAfter(sessionTimestamp)))sessionTimestamp=carried;
+    }
+    /**
+     * 開き直しをまたいで引き継ぐ握手の時刻。前に作った管理の最後の時刻を足し込んでから返す。まだなければ null。
+     * <p>
+     * The handshake timestamp carried over across reopens. Folds in the last timestamp of the manager created before, then returns it. Null if none yet.
+     *
+     * @return 引き継ぐ時刻か null。The carried-over timestamp, or null.
+     */
+    Instant sessionTimestamp(){
+        Instant last=lastSessions==null?null:lastSessions.lastTimestamp();
+        // 小さい値や null で上書きしない。 / Never overwrite with a smaller value or null.
+        if(last!=null&&(sessionTimestamp==null||last.isAfter(sessionTimestamp)))sessionTimestamp=last;
+        return sessionTimestamp;
+    }
     SessionManager sessions(Clock clock,java.util.function.LongSupplier ticker) {
-        validate(true);var manager=new SessionManager(state,certificate,handshakeSecret,groupKey,keyVersion,clock,ticker,coreGroupSize());
+        validate(true);var manager=new SessionManager(state,certificate,handshakeSecret,groupKey,keyVersion,clock,ticker,coreGroupSize(),sessionTimestamp());
         try{if(peerCertificate!=null && state.localCertificateReason(peerCertificate,peerCertificate.field(1))!=UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_EXPIRED)
                 manager.rememberPeer(peerCertificate);
             if(isAdministrator())for(var entry:pendingRenewals.entrySet()) {
                 byte[] id=Hex.decode(entry.getKey());
                 if(manager.peerCertificate(id)!=null)manager.restorePeerRenewal(id,renewalCertificate(entry.getValue()),Crypto.ed25519Public(administratorSecret));
             }
-            return manager;}
+            lastSessions=manager;return manager;}
         catch(RuntimeException e){manager.close();throw e;}
     }
     /** ByteArrayOutputStreamの内部の平文も使い終わったら消す。 */
@@ -496,6 +537,8 @@ final class LanGroup implements AutoCloseable {
         closed=true;Crypto.wipe(identitySecret);Crypto.wipe(handshakeSecret);Crypto.wipe(administratorSecret);Crypto.wipe(groupKey);
         for(byte[] renewal:pendingRenewals.values())Crypto.wipe(renewal);pendingRenewals.clear();
         clearPendingPeer();peerCertificate=null;peerAddress=null;certificate=null;
+        // 引き継ぐ握手の時刻も忘れる（DTAK-35）。 / Also forget the carried-over handshake timestamp (DTAK-35).
+        sessionTimestamp=null;lastSessions=null;
     }
     @Override public String toString(){return "LanGroup";}
 }
