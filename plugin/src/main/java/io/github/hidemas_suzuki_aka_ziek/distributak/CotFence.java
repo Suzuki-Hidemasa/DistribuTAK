@@ -18,7 +18,9 @@ final class CotFence {
     }
     synchronized void failedEvent(long now,boolean blocked){registered(false,now);if(blocked&&consumed<Long.MAX_VALUE)consumed++;}
     synchronized void poll(long now){if(state==State.WAITING&&now-began>=5_000_000_000L)state=State.FAILED;}
-    synchronized void saved(Set<String> uids){if(uids.size()>SyncState.MAX_UIDS)throw new IllegalArgumentException("柵の記録が上限です");received=Set.copyOf(uids);}
+    // 柵は全グループで 1 つなので、グループごとの上限の和まで持つ（04 §8.4）。
+    // The fence is shared by all groups, so it holds up to the sum of the per-group limits (04 §8.4).
+    synchronized void saved(Set<String> uids){if(uids.size()>SyncState.MAX_UIDS*GroupSlot.MAX_GROUPS)throw new IllegalArgumentException("柵の記録が上限です");received=Set.copyOf(uids);}
     synchronized boolean contains(String uid){return uid!=null&&received.contains(uid);}
     synchronized boolean consume(String uid,boolean deletion,Set<String> targets){
         if(state==State.STOPPED)return false;
