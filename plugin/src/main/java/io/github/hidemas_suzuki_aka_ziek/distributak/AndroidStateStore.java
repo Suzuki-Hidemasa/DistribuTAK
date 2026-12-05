@@ -16,7 +16,7 @@ import io.github.hidemas_suzuki_aka_ziek.distributak.core.ExternalMarks;
 /** ATAKのUIDの内部領域だけを使う。操作はControllerの作業スレッドと核のjoinスレッドから呼ぶ。
  * 同時には呼ばず、Controllerが口のcloseでjoinの終了を待ってから確定・取消・消去する。 */
 final class AndroidStateStore implements LanRuntime.Storage {
-    private final AtomicFile state,settings,completed,joining,sync,external;
+    private final AtomicFile state,settings,completed,joining,sync,external,position;
     private final File directory,root;
     private final GroupSlot slot;
     private final StateEnvelope envelope;
@@ -49,6 +49,7 @@ final class AndroidStateStore implements LanRuntime.Storage {
         completed=new AtomicFile(new File(directory,"erased.bin"));
         sync=new AtomicFile(new File(directory,"sync.bin"));
         external=new AtomicFile(new File(directory,"external.bin"));
+        position=new AtomicFile(new File(directory,PositionChoice.FILE));
         erased=exists(completed);
         envelope=new StateEnvelope(new StateEnvelope.CipherBox(){
             public StateEnvelope.Sealed seal(byte[] plain,byte[] aad)throws Exception {
@@ -146,6 +147,15 @@ final class AndroidStateStore implements LanRuntime.Storage {
      * When the inventory is broken, removes every second or later slot on the user's request (chapter 9 item 38). The first slot is not touched.
      */
     static void resetGroups(Context host)throws Exception {inventory(host).reset(MARKERS,AndroidStateStore::deleteKey,ATOMIC_DELETE);}
+    /**
+     * 目録にある枠の数を数える（起動のときのメモリの上限を分ける数。9 章の 39 b）。読めないときは 1。目録は書き換えない（読む口は立ち直りと同じ AtomicFile なので、書きかけの残りを片付けることはある）。LanGroups の作業スレッドが動く前に、画面のスレッドで 1 回だけ呼ぶ。
+     * <p>
+     * Counts the listed slots (the divisor for memory limits at start; chapter 9 item 39 b). 1 when it cannot be read. The inventory is not rewritten (the reader is the same AtomicFile as recovery, so it may tidy a leftover partial write). Called once on the screen thread before the LanGroups worker runs.
+     */
+    static int listedGroups(Context host) {
+        try{return Math.max(1,inventory(host).slots().size());}
+        catch(Exception|LinkageError e){return 1;}
+    }
     /**
      * LanGroups が使う、この端末の目録と枠の保存の口。
      * <p>
@@ -288,8 +298,14 @@ final class AndroidStateStore implements LanRuntime.Storage {
         public boolean exists(){return AndroidStateStore.exists(external);}
         public byte[] read()throws Exception{return AndroidStateStore.read(external,ExternalMarks.MAX_ENVELOPE_BYTES);}
     });}
-    public io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncSpill openSpill(LanGroup group){
-        return new ColdFileStore(new File(directory,"sync-cache"),envelope,group.groupId,group.id(),ColdFileStore.DEFAULT_BYTES,ColdFileStore.DEFAULT_FILES);
+    public io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncSpill openSpill(LanGroup group){return openSpill(group,1);}
+    /**
+     * 退避の 64 MiB と件数を、動いているグループの数で分けて開く（04 §8.4・9 章の 39 b）。1 つのときは今と同じ値。
+     * <p>
+     * Opens the spill with the 64 MiB and the file count split by the number of running groups (04 §8.4, chapter 9 item 39 b). With one group the values are today's.
+     */
+    @Override public io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncSpill openSpill(LanGroup group,int share){
+        return new ColdFileStore(new File(directory,"sync-cache"),envelope,group.groupId,group.id(),GroupBudget.spillBytes(share),GroupBudget.spillFiles(share));
     }
     public ExternalMarks loadExternal(LanGroup group)throws Exception{return externalStorage().load(group);}
     public void saveExternal(LanGroup group,ExternalMarks marks)throws Exception{externalStorage().save(group,marks);}
@@ -319,6 +335,25 @@ final class AndroidStateStore implements LanRuntime.Storage {
      * Whether the other group's slot uses this port (04 §8.4, chapter 9 item 39 c). The settings are only read raw.
      */
     @Override public boolean portTaken(int value){return LanSupport.otherPorts(root,slot.index).contains(value);}
+    /**
+     * この枠の position.bin を読む（04 §8.4・9 章の 43）。無ければ送る、読めなければ送らない。
+     * <p>
+     * Reads this slot's position.bin (04 §8.4, chapter 9 item 43). Missing means send; unreadable means do not send.
+     */
+    @Override public PositionChoice.Reading loadPosition(){return PositionChoice.load(positionBlob());}
+    /**
+     * この枠の position.bin に書く。制御の作業スレッドで呼ぶので、消去・枠を外すのと重ならない（枠のディレクトリを作り直さない）。
+     * <p>
+     * Writes this slot's position.bin. It is called on the controller's worker, so it never overlaps erasing or removing the slot (the slot directory is never recreated).
+     */
+    @Override public void savePosition(boolean send)throws Exception{PositionChoice.save(positionBlob(),send);}
+    private PositionChoice.Blob positionBlob(){
+        return new PositionChoice.Blob(){
+            public boolean exists(){return AndroidStateStore.exists(position);}
+            public byte[] read()throws Exception{return AndroidStateStore.read(position,PositionChoice.MAX_BYTES);}
+            public void write(byte[] bytes)throws Exception{StateEnvelope.writeAtomic(bytes,new Target(position));}
+        };
+    }
     public void setPort(int next,LanGroup group)throws Exception {
         LanSupport.port(next,new SecureRandom());
         int previous=port;

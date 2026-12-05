@@ -15,7 +15,7 @@ import java.util.Arrays;
 import io.github.hidemas_suzuki_aka_ziek.distributak.core.*;
 
 /** 秘密のDialogと公開状態のPaneの内容。 */
-final class LanScreen implements LanController.Ui,AutoCloseable {
+final class LanScreen implements GroupView.Screen,AutoCloseable {
     final LinearLayout root;
     private final Context context;
     private final Activity activity;
@@ -43,6 +43,10 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
     private boolean resumed;
     private LanController.Ticket permissionTicket;
     private LanController.Status last;
+    // 消去のボタンの代わりの動き（2 つ目のグループでは枠ごと外す。04 §8.4）。null なら今の消去。
+    // A replacement action for the erase button (the second group removes its whole slot; 04 §8.4). Null means the current erase.
+    private Runnable eraseAction;
+    private String eraseTitle,eraseMessage;
     private final Application.ActivityLifecycleCallbacks lifecycle=new Application.ActivityLifecycleCallbacks(){
         public void onActivityCreated(Activity a,Bundle b){}
         public void onActivityStarted(Activity a){}
@@ -100,15 +104,62 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
             try{int value=Integer.parseInt(port.getText().toString());LanSupport.port(value,new java.util.Random());controller.setPort(value);}
             catch(RuntimeException e){Toast.makeText(context,"49152〜65535の番号を入れてください",Toast.LENGTH_SHORT).show();}
         });
-        erase=button("消去",()->new AlertDialog.Builder(context).setTitle("鍵と所属を消去します")
+        // このグループへ自分の位置を送るかを選ぶ（AC#5。04 §8.4・9 章の 43）。押すたびに切り替わり、枠の position.bin に保存する。
+        // Chooses whether the own position is sent to this group (AC#5; 04 §8.4, chapter 9 item 43). Each press toggles it and saves it in the slot's position.bin.
+        positionButton=button(POSITION_OFF_BUTTON,()->controller.sendPosition(last==null||!last.position));
+        erase=button("消去",()->{
+            Runnable action=eraseAction;
+            if(action!=null){
+                new AlertDialog.Builder(context).setTitle(eraseTitle).setMessage(eraseMessage)
+                        .setNegativeButton("戻る",null).setPositiveButton("消去",(dialog,which)->runMain(()->{hideSensitive();action.run();})).show();
+                return;
+            }
+            new AlertDialog.Builder(context).setTitle((heading==null?"":heading+"の")+"鍵と所属を消去します")
                 .setMessage("通信を止め、鍵とグループの記録を消します。消去後は別のグループを作るか、新しい招待を読んでください。")
-                .setNegativeButton("戻る",null).setPositiveButton("消去",(dialog,which)->runMain(()->{hideSensitive();controller.erase();})).show());
+                .setNegativeButton("戻る",null).setPositiveButton("消去",(dialog,which)->runMain(()->{hideSensitive();controller.erase();})).show();
+        });
         if(activity!=null){activity.getApplication().registerActivityLifecycleCallbacks(lifecycle);activity.getWindow().getDecorView().addOnLayoutChangeListener(windowLayout);}
     }
-    void attach(LanController controller){this.controller=controller;}
+    @Override public void attach(LanController controller){this.controller=controller;}
+    /**
+     * 制御から外す。秘密の窓を閉じ、ボタンを押せないようにする（2 つ目のグループを消去したとき。04 §8.4）。
+     * <p>
+     * Detaches from the controller, closes secure windows and disables the buttons (when the second group is erased; 04 §8.4).
+     */
+    @Override public void detach(){
+        hideSensitive();controller=null;
+        // 外したグループのポートの番号を入力欄に残さない（04 §8.4）。
+        // The removed group's port number does not stay in the input field (04 §8.4).
+        port.setText("");
+        render(new LanController.Status("",false,false,false,false,true,false,false,false,0,false,false));
+        last=null;
+    }
+    /**
+     * 消去のボタンの動きを差し替える（2 つ目のグループは LanGroups.remove で枠ごと外す。04 §8.4）。
+     * <p>
+     * Replaces the erase button's action (the second group removes its whole slot through LanGroups.remove; 04 §8.4).
+     * @param title 確かめる窓の題。The confirmation title.
+     * @param message 確かめる窓の文。The confirmation text.
+     * @param action 消去を確かめたときの動き。The action after confirming.
+     */
+    void eraseWith(String title,String message,Runnable action){eraseTitle=title;eraseMessage=message;eraseAction=action;}
     private void runMain(Runnable action){if(controller!=null)controller.runMain(action);else action.run();}
     private void postMain(Runnable action){main.post(()->runMain(action));}
     private void laterMain(Runnable action,long delay){main.postDelayed(()->runMain(action),delay);}
+    private Button positionButton;
+    // このグループの見出し（「1 つ目のグループ」など。04 §8.4）。null なら出さない。
+    // This group's heading (such as "the first group"; 04 §8.4). Null shows none.
+    private String heading;
+    /**
+     * 画面の上にグループの見出しを出す。消去の確かめの窓の題にも入れる（04 §8.4）。
+     * <p>
+     * Shows the group heading on top of the screen. It is also put in the erase confirmation title (04 §8.4).
+     * @param title 見出し。The heading.
+     */
+    void heading(String title){
+        heading=title;
+        TextView view=new TextView(context);view.setText(title);view.setTextSize(18);root.addView(view,0);
+    }
     private Button button(String title,Runnable action){Button button=new Button(context);button.setText(title);button.setEnabled(false);root.addView(button);button.setOnClickListener(view->{if(controller!=null)runMain(action);});return button;}
     private static Activity activity(Context context) {
         for(int n=0;n<16&&context!=null;n++) {
@@ -141,6 +192,7 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
         if(fenceAnyTest!=null)fenceAnyTest.setEnabled(usable&&status.running);
         if(fenceTakServerTest!=null)fenceTakServerTest.setEnabled(usable&&status.running);
         portButton.setEnabled(usable&&!status.running);port.setEnabled(usable&&!status.running);
+        positionButton.setText(status.position?POSITION_OFF_BUTTON:POSITION_ON_BUTTON);positionButton.setEnabled(usable&&status.positionChoice);
         if(!port.hasFocus()&&status.port!=0)port.setText(Integer.toString(status.port));erase.setEnabled(!status.busy);
         if(!status.wifi)hideSensitive();
     }
@@ -250,6 +302,10 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
     @Override public void adminBackupQr(byte[] pixels) {showQr(BACKUP_NOTICE,pixels);}
     // メンバーを探す QR の文（04 §5.2）。秘密は入らないので 60 秒では消さない。閉じる・隠れる・Wi-Fi が切れるでは消す。
     // Text for the peer discovery QR code (04 §5.2). It holds no secret, so it is not cleared after 60 seconds; it is cleared on close, hide or Wi-Fi loss.
+    // 位置を送るかを選ぶボタンの文（9 章の 43）。
+    // The labels of the position choice button (chapter 9 item 43).
+    static final String POSITION_OFF_BUTTON="このグループへ自分の位置を送らない";
+    static final String POSITION_ON_BUTTON="このグループへ自分の位置を送る";
     static final String PEER_NOTICE="メンバーを探す QR。同じグループのメンバーに読んでもらってください。";
     @Override public void peerQr(byte[] pixels) {showQr(PEER_NOTICE,pixels,false);}
     private void showQr(String title,byte[] pixels) {showQr(title,pixels,true);}
@@ -319,7 +375,13 @@ final class LanScreen implements LanController.Ui,AutoCloseable {
         }),status);
         laterMain(()->{if(epoch==sensitiveGeneration)hideSensitive();},60_000);
     }
-    void setVisible(boolean visible){this.visible=visible;if(!visible)hideSensitive();}
+    @Override public void setVisible(boolean visible){
+        this.visible=visible;
+        // 選んでいないグループの画面は隠す（隠すと秘密の窓も閉じる）。
+        // The screen of an unselected group is hidden (hiding also closes secure windows).
+        root.setVisibility(visible?View.VISIBLE:View.GONE);
+        if(!visible)hideSensitive();
+    }
     @Override public void hideSensitive() {
         if(managementConfirmation!=null){hideManagementConfirmation();if(controller!=null)controller.cancelManagement();}
         sensitiveGeneration++;permissionPending=false;permissionTicket=null;clearSensitive();

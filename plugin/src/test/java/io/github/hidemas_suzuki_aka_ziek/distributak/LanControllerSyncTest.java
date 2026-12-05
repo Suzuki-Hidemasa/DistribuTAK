@@ -93,6 +93,29 @@ public class LanControllerSyncTest {
         public boolean ready(){return active&&fence.ready();}public boolean failed(){return active&&fence.failed();}
         void registered(){fence.registered(true,time.getAsLong());}
     }
+    @Test public void syncStartUsesTheGroupShareOfTheMemoryLimits()throws Exception {
+        // 9 章の 39 b: 同期を始めるとき、一覧の予算・熱いキャッシュ・退避を、動いているグループの数で分けた値にする。
+        // Chapter 9 item 39 b: when sync starts, the list budget, hot cache and spill use the values split by the number of running groups.
+        try(var node=new LanControllerHarness(null,new Cot())){
+            node.share=2;node.create();
+            assertEquals(2,node.disk.spillShare);
+            var sync=LanControllerHarness.field(node.controller,"sync");
+            var limits=(io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncLimits)LanControllerHarness.field(sync,"limits");
+            assertEquals(GroupBudget.limits(io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncLimits.DEFAULT,2),limits);
+            var cache=LanControllerHarness.field(sync,"cache");
+            assertEquals(GroupBudget.cacheBytes(limits,2),LanControllerHarness.field(cache,"memoryLimit"));
+            assertEquals(GroupBudget.cacheEntries(2),LanControllerHarness.field(cache,"referenceLimit"));
+        }
+        // 1 つのときは今と同じ値。
+        // With one group the values are the same as today.
+        try(var node=new LanControllerHarness(null,new Cot())){
+            node.create();
+            assertEquals(1,node.disk.spillShare);
+            var sync=LanControllerHarness.field(node.controller,"sync");
+            assertEquals(io.github.hidemas_suzuki_aka_ziek.distributak.core.SyncLimits.DEFAULT,LanControllerHarness.field(sync,"limits"));
+            assertEquals(8192,LanControllerHarness.field(LanControllerHarness.field(sync,"cache"),"referenceLimit"));
+        }
+    }
     @Test public void controllerUsesWorkerSpillAndDiscardsItOnDisconnectAndReconnect()throws Exception {
         try(var node=new LanControllerHarness(null,new Cot())){
             node.create();assertEquals(1,node.disk.spillOpens);

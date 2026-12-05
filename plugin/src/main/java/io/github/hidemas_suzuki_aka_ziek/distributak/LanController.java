@@ -56,6 +56,17 @@ final class LanController implements AutoCloseable {
     // 手で入れたポートが、もう片方のグループと同じときの固定文（04 §8.4・9 章の 39 c）。
     // The fixed text when a manual port equals the other group's (04 §8.4, chapter 9 item 39 c).
     static final String PORT_TAKEN="もう片方のグループと違う番号を入れてください";
+    // 位置を送るかの選択の固定文（04 §8.4・9 章の 43）。
+    // Fixed texts for the position choice (04 §8.4, chapter 9 item 43).
+    static final String POSITION_SENDING="自分の位置: このグループへ送る";
+    static final String POSITION_QUIET="自分の位置: このグループへ送らない";
+    static final String POSITION_ON="このグループへ自分の位置を送ります";
+    static final String POSITION_OFF="このグループへ自分の位置を送りません";
+    static final String POSITION_UNAVAILABLE="位置を送るかは、グループに入ってから選んでください";
+    static final String POSITION_SAVE_FAILED="位置を送るかの選択を保存できません。前の選択のままです";
+    // 2 つ目からのグループで自分の証明書が無効なときの固定文（04 §8.4）。そのグループは自分では消せない。
+    // The fixed text when the own certificate is invalid in a second or later group (04 §8.4). That group cannot erase itself.
+    static final String SLOT_CERTIFICATE_INVALID="自分の証明書が無効です。上の帯の「2 つ目のグループを消去」で外してください";
     private static final class Abandoned extends RuntimeException {}
     private static final class RenewalSaveFailure extends Exception {}
     static final class Status {
@@ -76,6 +87,9 @@ final class LanController implements AutoCloseable {
         // メンバーを探す QR を出す・読むを押せるか（メンバーで、通信と DHT が動いているとき。04 §5.2）。
         // Whether the peer discovery QR code can be shown or read (a member with the endpoint and the DHT running, 04 §5.2).
         boolean peer;
+        // 自分の位置をこのグループへ送るか・選ぶボタンを押せるか（9 章の 43）。
+        // Whether the own position is sent to this group, and whether the choice button can be pressed (chapter 9 item 43).
+        boolean position=true,positionChoice;
         /** 画面の「DHTを探し直す」ボタンを押せるか（DHT が動いているとき）。 */
         final boolean dht;
         Status(String text,boolean ready,boolean wifi,boolean member,boolean admin,boolean busy,boolean running,boolean erased,boolean erasing,int port,boolean rejoin,boolean reinvite){
@@ -99,6 +113,9 @@ final class LanController implements AutoCloseable {
     private final AtomicBoolean mainFailed=new AtomicBoolean();
     private boolean mainFailurePublished;
     private LanRuntime.Storage store;
+    // 位置を送るかの選択（9 章の 43）。保存から読んだ値。作業スレッドでだけ触る。
+    // The position choice (chapter 9 item 43), as read from storage. Touched only on the worker.
+    private PositionChoice.Reading position=PositionChoice.Reading.SEND;
     private LanRuntime.Network wifi;
     private LanRuntime.Link bound;
     private LanGroup group;
@@ -214,10 +231,13 @@ final class LanController implements AutoCloseable {
             runtime.selfCheck.run();CoreSelfCheck.run(clock,runtime.nanos);
             selfCheckPassed=true;selfCheck="自己確認: 成功";log("Self-check PASS: Noise_IKpsk2 handshake, transport, TOTP; clock=elapsedRealtimeNanos");
             store=runtime.stores.open();
+            // 位置を送るかの選択を、同期を始める前に保存から読んでハブへ伝える（9 章の 43）。
+            // The position choice is read from storage and passed to the hub before sync starts (chapter 9 item 43).
+            applyPosition();
             try{group=store.load(clock);}
             catch(StateSettings.Rollback e){ready=false;message="保存が古い状態に戻っています";return;}
             catch(StoredCertificateFailure e){
-                if(e.reason==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_INVALID){eraseInternal();message="自分の証明書が無効です。消去しました";}
+                if(e.reason==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_INVALID){eraseInvalidCertificate();}
                 else {ready=false;message=e.reason==UdpEndpoint.CloseReason.CLOCK_FAILURE?CLOCK:INTERNAL;}
                 return;
             }catch(SecurityException e){ready=false;message=INTERNAL;return;}
@@ -411,7 +431,7 @@ final class LanController implements AutoCloseable {
         stopNetwork();if(!expiredAdministrator)releaseGroup();joining=false;
         if(expiredAdministrator){openExpiredAdministrator();}
         else if(reason==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_INVALID){
-            reconnect.stop();try{eraseInternal();message="自分の証明書が無効です。消去しました";}catch(Exception e){fail("消去を完了できません。通信を停止しました");return;}
+            reconnect.stop();try{eraseInvalidCertificate();}catch(Exception e){fail("消去を完了できません。通信を停止しました");return;}
         }else if(reason==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_EXPIRED){reconnect.stop();certificateExpired=true;message=EXPIRED;}
         else if(reason==UdpEndpoint.CloseReason.CLOCK_FAILURE||reason==UdpEndpoint.CloseReason.RANDOM_FAILURE||reason==UdpEndpoint.CloseReason.RECEIVE_FAILURE){
             reconnect.failed(runtime.nanos.getAsLong());
@@ -515,7 +535,11 @@ final class LanController implements AutoCloseable {
         captureBaseline.restore(initial);
         long epoch=generation.get();syncReceived=initial.receivedUids();importExternal=loadedExternal;
         var imports=new CotImportGate(main,()->!stopped&&epoch==generation.get(),()->importExternal,source,CotPort.REAL_IMPORT_ENABLED,runtime.cot::accept,importStatus::gateSkipped,importStatus::invalidInput);
-        var cache=new SyncCache(store.openSpill(group),Math.max(1,Math.min(4*1024*1024,runtime.syncLimits.totalBytes()/4)),8192,runtime.nanos,random);
+        // メモリと退避の上限は、同期を始めるときに動いているグループの数で分ける（04 §8.4・9 章の 39 b）。1 つのときは今と同じ値。
+        // Memory and spill limits are split by the number of running groups when sync starts (04 §8.4, chapter 9 item 39 b). With one group they are today's values.
+        int share=GroupBudget.share(runtime.groupShare.getAsInt());
+        var limits=GroupBudget.limits(runtime.syncLimits,share);
+        var cache=new SyncCache(store.openSpill(group,share),GroupBudget.cacheBytes(limits,share),GroupBudget.cacheEntries(share),runtime.nanos,random);
         try{sync=new CotSync(group.id(),initial,clock,runtime.nanos,new CotSync.Store(){
             private void saved(SyncState snapshot){syncUidLimitReached=snapshot.uidCount()>=SyncState.MAX_UIDS;syncReceived=snapshot.receivedUids();runtime.cot.saved(syncReceived);runtime.cot.captureSaved(snapshot);}
             public void save(SyncState snapshot)throws Exception{store.saveSync(group,snapshot);saved(snapshot);}
@@ -526,7 +550,7 @@ final class LanController implements AutoCloseable {
         },
                 (peer,session,plain)->endpoint!=null&&endpoint.sendIfSession(peer,session,plain,CorePersistenceCoordinator.Operation.COT_SEND),
                 imports::notice,random,MINIMUM_COT_INTERVAL_NANOS,loadedExternal,
-                marks->{store.saveExternal(group,marks);importExternal=marks;externalLimitReached=marks.full();importStatus.savedMarks(marks.size());},runtime.syncLimits,cache);}
+                marks->{store.saveExternal(group,marks);importExternal=marks;externalLimitReached=marks.full();importStatus.savedMarks(marks.size());},limits,cache);}
         catch(RuntimeException e){cache.close();throw e;}
         loadedExternal=null;
         String selfUid=runtime.cot.selfUid();
@@ -1699,14 +1723,45 @@ final class LanController implements AutoCloseable {
     });}
     void setPort(int port){submit(()->{requireReady();if(port<49152||port>65535)throw new Unavailable("49152〜65535の番号を入れてください");if(endpoint!=null)throw new Unavailable("通信中です");if(store.portTaken(port))throw new Unavailable(PORT_TAKEN);requireGroup();store.setPort(port,group);releaseGroup();message="ポートを保存しました";});}
     void disconnect(){submit(()->{reconnect.stop();stopNetwork();releaseGroup();message="通信を停止しました";main.accept(()->{if(!stopped)ui.hideSensitive();});});}
+    /**
+     * このグループへ自分の位置を送るかを選び、枠の position.bin に保存してからハブへ伝える（AC#5。04 §8.4・9 章の 43）。
+     * 選べるのは、グループに入っているときだけ（未所属の選択は消去や作成の失敗で消えるため）。保存に失敗したら、前の選択のまま固定文を出す。
+     * <p>
+     * Chooses whether the own position is sent to this group, saves it in the slot's position.bin, then tells the hub (AC#5; 04 §8.4, chapter 9 item 43).
+     * It can be chosen only while in a group (a choice made without a group would be lost by erasing or a failed creation). If saving fails, the previous choice stays and a fixed text is shown.
+     * @param send 送るなら true。True to send.
+     */
+    void sendPosition(boolean send){submit(()->{
+        if(store==null||!savedMember)throw new Unavailable(POSITION_UNAVAILABLE);
+        try{store.savePosition(send);}catch(Exception|LinkageError e){throw new Unavailable(POSITION_SAVE_FAILED);}
+        position=send?PositionChoice.Reading.SEND:PositionChoice.Reading.QUIET;runtime.cot.sendPosition(send);
+        message=send?POSITION_ON:POSITION_OFF;
+    });}
+    // 保存から位置の選択を読み直してハブへ伝える。読めないときは送らない（安全側）。投げない。
+    // Rereads the position choice from storage and tells the hub. When unreadable it does not send (the safe side). Never throws.
+    private void applyPosition(){
+        PositionChoice.Reading next;
+        try{next=store==null?PositionChoice.Reading.UNREADABLE:store.loadPosition();}
+        catch(RuntimeException|LinkageError e){next=PositionChoice.Reading.UNREADABLE;}
+        position=next;
+        try{runtime.cot.sendPosition(next.sends());}catch(RuntimeException e){log("LAN_POSITION_FAILED");}
+    }
+    // 自分の証明書が無効なときの消去。1 つ目は今のとおり消去する。2 つ目からの枠は自分では消せない（GroupStores が断る）ので、帯の消去で外すよう知らせる（04 §8.4）。
+    // Erasing when the own certificate is invalid. The first group erases as today. A second or later slot cannot erase itself (GroupStores refuses), so the user is told to remove it with the strip's erase (04 §8.4).
+    private void eraseInvalidCertificate()throws Exception {
+        try{eraseInternal();message="自分の証明書が無効です。消去しました";}
+        catch(GroupStores.SlotEraseRefused e){ready=false;message=SLOT_CERTIFICATE_INVALID;}
+    }
     void erase(){submit(this::eraseInternal);}
     private void eraseInternal()throws Exception {
         reconnect.stop();
         generation.incrementAndGet();
         // 消去が途中で失敗しても、段階 2 の待ちの時間の印を戻し、グループを手放す（戻した鍵の覚えはグループと一緒に手放す）。
+        // 位置の選択は消去で消えるので、保存から読み直してハブへ伝える（9 章の 43）。
         // Even if erasing fails midway, reset the stage-2 wait-time mark and release the group (the restored-key memory is released with the group).
+        // Erasing deletes the position choice, so it is reread from storage and passed to the hub (chapter 9 item 43).
         try{store=runtime.stores.erase(this::stopNetwork,this::releaseGroup);}
-        finally{forgetRestored();stopNetwork();releaseGroup();}
+        finally{forgetRestored();stopNetwork();releaseGroup();applyPosition();}
         if(wifi==null)wifi=runtime.network.open(()->enqueue(this::networkChanged));
         savedMember=false;savedAdmin=false;administrator=false;publicGroup="";certificateExpired=keyMissed=revokedPeerForgotten=false;storageWarning="";syncUidLimitReached=false;externalLimitReached=false;loadedExternal=null;
         ready=selfCheckPassed;storageStopped=false;invalidStopMarker=false;committedNotApplied=false;recoveryUnavailable=false;joining=false;tx=rx=reject=0;message="消去しました。グループを作るか、新しい招待を読んでください";
@@ -1729,7 +1784,7 @@ final class LanController implements AutoCloseable {
             try{requireGroup();openMember();startPeer();}
             catch(StoredCertificateFailure e){
                 reconnect.stop();
-                if(e.reason==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_INVALID){eraseInternal();message="自分の証明書が無効です。消去しました";}
+                if(e.reason==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_INVALID){eraseInvalidCertificate();}
                 else{message=e.reason==UdpEndpoint.CloseReason.CLOCK_FAILURE?CLOCK:INTERNAL;releaseGroup();}
             }
             catch(Exception e){reconnect.failed(runtime.nanos.getAsLong());if(!reconnect.active())message=RETRY_STOPPED;}
@@ -2149,6 +2204,10 @@ final class LanController implements AutoCloseable {
         if(group!=null&&group.signerRemovedPeerForgotten)text+="\n"+SIGNER_REMOVED_PEER;
         if(keyMissed)text+="\n新しいグループの鍵があるようです。管理者の新しい招待を読んでください";
         if(!storageWarning.isEmpty())text+="\n"+storageWarning;
+        // 位置を送るかの選択（9 章の 43）。グループに入っているときと、読めないときだけ出す。
+        // The position choice (chapter 9 item 43). Shown only while in a group, or when it is unreadable.
+        if(position==PositionChoice.Reading.UNREADABLE)text+="\n"+PositionChoice.UNREADABLE;
+        else if(member)text+="\n"+(position.sends()?POSITION_SENDING:POSITION_QUIET);
         if(store!=null&&store.largeState())text+="\n保存の大きさが512KiBを超えています";
         text+="\n試験DATA 送信: "+tx+" 受信: "+rx+" 拒否: "+reject;
         if(sync!=null)importStatus.expired(sync.externalExpired());
@@ -2170,6 +2229,7 @@ final class LanController implements AutoCloseable {
         status.restore=member&&!status.managementAdmin&&endpoint!=null&&dhtOn;
         status.stageTwo=stageTwoReady()&&endpoint!=null&&dhtOn;
         status.peer=member&&endpoint!=null&&dhtOn;
+        status.position=position.sends();status.positionChoice=member&&store!=null;
         main.accept(()->{if(!stopped)ui.render(status);});
     }
     @Override public void close(){closeThen(clean->{});}
