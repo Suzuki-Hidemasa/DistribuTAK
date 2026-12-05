@@ -379,6 +379,162 @@ public class LanBothCertificatesExpiredTest {
     }
 
     /**
+     * 口が受信の失敗などで閉じ、自動のつなぎ直しを待つ間に自分の証明書が切れたメンバーも、手の「接続する」と同じに
+     * 期限切れの文が出て、招待を読んで入り直せる（DTAK-36。04 §4.4）。核は期限切れの自分の証明書で口を開けないので、
+     * 直す前は、自動のつなぎ直しが口を開けようとして失敗を 3 回数え、「続けて3回失敗したため、自動のつなぎ直しを止めました」で
+     * 止まっていた。その間は入り直しの画面にならず、利用者が「接続する」を押して初めて期限切れの文が出た。
+     * <p>
+     * A member whose own certificate expired while waiting for the automatic reconnect after its endpoint closed (on a
+     * receive failure and so on) also sees the expiry text and can read an invitation to rejoin, the same as with the
+     * manual Connect (DTAK-36; 04 §4.4). The core does not open an endpoint with an expired own certificate, so before the
+     * fix the automatic reconnect counted three failures trying to open it and stopped with "stopped automatic reconnecting
+     * after three failures in a row". Meanwhile the rejoin screen did not appear, and the expiry text appeared only after the
+     * user pressed Connect.
+     */
+    @Test public void memberExpiredWhileAutoReconnectingSeesExpiryAndCanRejoin()throws Exception {
+        var disks=LanBehaviourFixTest.validPair();long expires;
+        try(var m=disks[1].load(LanControllerHarness.CLOCK)){expires=m.certificate.expiresAt();}
+        var time=new LanAdministratorCertificateTest.Time();
+        try(var member=new LanControllerHarness(disks[1],CotPort.NONE,time)){
+            assertNotNull(member.endpoint());
+            // 受信の失敗で口が閉じ、自動のつなぎ直しを待つ間に自分の証明書を切らす。
+            // The endpoint closes on a receive failure, and the own certificate expires while the automatic reconnect waits.
+            LanBehaviourWiringTest.closed(member,UdpEndpoint.CloseReason.RECEIVE_FAILURE);
+            assertNull(member.endpoint());
+            time.millis=expires;
+            // つなぎ直しの時刻を 1 回だけ過ぎる。1 回目で期限切れとして止まり、失敗を数えて続けない。
+            // Pass the reconnect time once. The first attempt stops as expired, without counting failures and retrying.
+            member.offset.addAndGet(60_000_000_000L);member.tick();
+            assertNull(member.endpoint());
+            assertTrue(member.ui.last.text,member.ui.last.rejoin);
+            assertTrue(member.ui.last.text.contains("証明書の期限が切れました"));
+            assertFalse(member.ui.last.text.contains("処理できません"));
+            // そのあと時間がたっても、口を開け直そうとせず、文も変わらない。
+            // Even as time passes afterwards, it does not try to reopen the endpoint and the text does not change.
+            for(int i=0;i<3;i++){member.offset.addAndGet(60_000_000_000L);member.tick();}
+            assertNull(member.endpoint());
+            assertTrue(member.ui.last.rejoin);
+            assertTrue(member.ui.last.text.contains("証明書の期限が切れました"));
+            // 管理者の招待を読んで入り直せる（管理者が持つメンバーの枠も同じ時に切れている）。
+            // It can rejoin by reading the administrator's invitation (the administrator's slot for the member expired at the same time).
+            try(var admin=new LanControllerHarness(disks[0],CotPort.NONE,time)){
+                member.beginJoin(admin);
+                LanControllerHarness.until(()->!member.ui.last.busy&&member.ui.last.running,admin,member);
+                try(var saved=disks[1].load(time)){assertTrue(saved.certificate.expiresAt()>expires);}
+            }
+        }
+    }
+
+    /**
+     * 口が受信の失敗で閉じ、自動のつなぎ直しを待つ間に自分の証明書が切れた管理者は、手の「接続する」と同じに
+     * 口を開けるときに自分の証明書を更新して、口を開け直す（DTAK-36。04 §4.4）。
+     * <p>
+     * An administrator whose own certificate expired while waiting for the automatic reconnect after its endpoint closed
+     * on a receive failure renews its own certificate when opening the endpoint and reopens it, the same as with the
+     * manual Connect (DTAK-36; 04 §4.4).
+     */
+    @Test public void administratorExpiredWhileAutoReconnectingRenewsAndReopens()throws Exception {
+        var disks=LanBehaviourFixTest.validPair();long expires;
+        try(var a=disks[0].load(LanControllerHarness.CLOCK)){expires=a.certificate.expiresAt();}
+        var time=new LanAdministratorCertificateTest.Time();
+        try(var admin=new LanControllerHarness(disks[0],CotPort.NONE,time)){
+            assertNotNull(admin.endpoint());
+            LanBehaviourWiringTest.closed(admin,UdpEndpoint.CloseReason.RECEIVE_FAILURE);
+            assertNull(admin.endpoint());
+            time.millis=expires;
+            admin.offset.addAndGet(60_000_000_000L);admin.tick();
+            assertNotNull(admin.ui.last.text,admin.endpoint());
+            assertTrue(admin.ui.last.running);
+            try(var saved=disks[0].load(time)){assertTrue(saved.certificate.expiresAt()>expires);}
+        }
+    }
+
+    /**
+     * 入り直しの予定（RejoinStart）で管理者から始める道でも、管理者の自分の証明書は、動いている間の自己更新
+     * （1 時間ごとに確かめ、残りが寿命の 3 分の 1 を切ったら更新する）で新しくなっているので、予定の 90 秒の間に切れない。
+     * 口を作り直さずに予定どおり管理者から始めて、通信が戻る（DTAK-36。04 §4.4）。
+     * 管理者の口は、メンバーの枠が切れたあとに開けたもの（核の表に期限切れの相手がいない）で、招待でも口を作り直さない。
+     * <p>
+     * On the path where the administrator starts by the rejoin plan (RejoinStart) as well, the administrator's own
+     * certificate has been renewed by the self-renewal while running (checked every hour, renewed once less than a third of
+     * the lifetime remains), so it does not expire within the plan's 90 seconds. The administrator starts as planned without
+     * recreating the endpoint, and communication comes back (DTAK-36; 04 §4.4). The administrator's endpoint was opened after
+     * the member's slot expired (the core table has no expired peer), so the invitation does not recreate it either.
+     */
+    @Test public void administratorNearExpiryRenewsWhileRunningAndRejoinStartRestores()throws Exception {
+        var disks=bothExpiredPair();byte[][] id=ids(disks);byte[] adminId=id[0],memberId=id[1];
+        var time=new LanAdministratorCertificateTest.Time();time.millis=NOW+1_000;
+        try(var admin=new LanControllerHarness(disks[0],CotPort.NONE,time)){
+            long adminExpiry=group(admin).certificate.expiresAt();
+            var endpoint=admin.endpoint();
+            admin.tick();
+            // 自分の証明書が切れる 20 秒前まで動き続ける（単調時計も同じだけ進む）。
+            // Keep running until 20 seconds before the own certificate expires (the monotonic clock advances by the same amount).
+            long span=adminExpiry-20_000-time.millis;
+            time.millis+=span;admin.offset.addAndGet(span*1_000_000L);admin.tick();
+            assertSame(endpoint,admin.endpoint());
+            assertTrue(group(admin).certificate.expiresAt()>adminExpiry);
+            try(var member=new LanControllerHarness(disks[1],CotPort.NONE,time)){
+                member.beginJoin(admin);
+                LanControllerHarness.until(()->!member.ui.last.busy&&member.ui.last.running,admin,member);
+                assertSame(endpoint,admin.endpoint());assertNotNull(plan(admin));
+                // 前の自分の証明書の期限を過ぎても、口は閉じず、予定どおり管理者から始めて戻る。
+                // Even past the previous own certificate's expiry, the endpoint stays open and the administrator starts as planned.
+                time.millis=adminExpiry;
+                admin.offset.addAndGet(SessionManager.RETRY_NANOS);member.offset.addAndGet(SessionManager.RETRY_NANOS);
+                LanControllerHarness.until(()->admin.endpoint().isEstablished(memberId)&&member.endpoint().isEstablished(adminId),admin,member);
+                assertSame(endpoint,admin.endpoint());
+                assertTrue(admin.logs.contains("LAN_REJOIN_ADMIN_START"));
+                administratorStarted(admin,member,adminId,memberId);
+            }
+        }
+    }
+
+    /**
+     * 今の限界の記録（DTAK-36。04 §4.4）: 動いている間の自己更新が働かずに、予定の 90 秒の間に管理者の自分の証明書が切れると、
+     * 管理者は自分の証明書を更新して口を開け直すが、予定は口を閉じるときに消えるので、管理者からは始めない。
+     * メンバーも管理者の枠が切れているので始めず、両方とも「握手中」のまま戻らない（消去して入り直す。案 (3)）。
+     * 試験では、自己更新の 1 時間ごとの確かめが来ないように、単調時計を進めずに壁時計だけを進めて作る。
+     * <p>
+     * Record of a current limitation (DTAK-36; 04 §4.4): when the self-renewal while running does not work and the
+     * administrator's own certificate expires within the plan's 90 seconds, the administrator renews its own certificate and
+     * reopens the endpoint, but the plan is dropped when the endpoint closes, so the administrator does not start. The member
+     * does not start either because its slot for the administrator has expired, and both stay at "handshaking" without
+     * recovering (erase and rejoin; option (3)). The test makes this by advancing only the wall clock without the monotonic
+     * clock, so that the hourly self-renewal check does not come.
+     */
+    @Test public void administratorExpiringDuringRejoinStartDropsPlan()throws Exception {
+        var disks=bothExpiredPair();byte[][] id=ids(disks);byte[] adminId=id[0],memberId=id[1];
+        var time=new LanAdministratorCertificateTest.Time();time.millis=NOW+1_000;
+        try(var admin=new LanControllerHarness(disks[0],CotPort.NONE,time)){
+            long adminExpiry=group(admin).certificate.expiresAt();
+            admin.tick();admin.tick();
+            time.millis=adminExpiry-20_000;
+            try(var member=new LanControllerHarness(disks[1],CotPort.NONE,time)){
+                var endpoint=admin.endpoint();
+                member.beginJoin(admin);
+                LanControllerHarness.until(()->!member.ui.last.busy&&member.ui.last.running,admin,member);
+                assertNotNull(plan(admin));assertSame(endpoint,admin.endpoint());
+                assertEquals(adminExpiry,group(admin).certificate.expiresAt());
+                // 予定の 1 通目より前に、管理者の自分の証明書が切れる。
+                // The administrator's own certificate expires before the plan's first message.
+                time.millis=adminExpiry;
+                // 核が口を閉じるのは口の糸なので、開け直すまで待つ。
+                // The core closes the endpoint on the endpoint's thread, so wait until it is reopened.
+                LanControllerHarness.until(()->admin.endpoint()!=null&&admin.endpoint()!=endpoint,admin,member);
+                assertNull(plan(admin));
+                assertTrue(group(admin).certificate.expiresAt()>adminExpiry);
+                for(int round=0;round<20;round++){
+                    admin.offset.addAndGet(SessionManager.RETRY_NANOS);member.offset.addAndGet(SessionManager.RETRY_NANOS);
+                    for(int i=0;i<5;i++){admin.tick();member.tick();Thread.sleep(2);}
+                }
+                assertFalse(admin.endpoint().isEstablished(memberId));assertFalse(member.endpoint().isEstablished(adminId));
+                assertFalse(admin.logs.contains("LAN_REJOIN_ADMIN_START"));
+            }
+        }
+    }
+
+    /**
      * 口を作り直す必要がある招待でも、進行中の管理の操作があれば、口を作り直さずに「今は操作できません」で断る。
      * 作り直すと、進行中の操作（OFFER_WAIT など）が文なしで取り消されるため（DTAK-26 の再レビュー）。
      * <p>

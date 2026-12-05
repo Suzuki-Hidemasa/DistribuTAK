@@ -1781,7 +1781,17 @@ final class LanController implements AutoCloseable {
         networkChanged();
         if(inbox.size()!=0&&(persistence==null||persistence.state()!=CorePersistenceCoordinator.State.PERSISTING))scheduleDrain();
         if(endpoint==null&&!releasePending&&ready&&savedMember&&selection()!=null&&!certificateExpired&&reconnect.due(runtime.nanos.getAsLong())){
-            try{requireGroup();openMember();startPeer();}
+            try{
+                requireGroup();
+                // 口が閉じている間に自分の証明書が切れたメンバーは、手の「接続する」と同じに、口を開けずに期限切れの文を出して入り直しを待つ
+                // （04 §4.4。DTAK-36）。核は期限切れの自分の証明書で口を開けないので、開けようとすると失敗を 3 回数えて止まるだけになる。
+                // A member whose own certificate expired while the endpoint was closed does not open it, shows the expiry text, and waits
+                // for a rejoin, the same as with the manual Connect (04 §4.4; DTAK-36). The core does not open an endpoint with an expired
+                // own certificate, so trying to open it would only count three failures and stop.
+                if(group!=null&&!group.isAdministrator()&&group.localCertificateReason()==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_EXPIRED){
+                    reconnect.stop();certificateExpired=true;message=EXPIRED;releaseGroup();
+                }else{openMember();startPeer();}
+            }
             catch(StoredCertificateFailure e){
                 reconnect.stop();
                 if(e.reason==UdpEndpoint.CloseReason.LOCAL_CERTIFICATE_INVALID){eraseInvalidCertificate();}
